@@ -297,6 +297,8 @@ package body V2_Cases is
          Data_Offset => 0,
          Data_Size   => 32,
          Is_Chunked  => True,
+         Is_Compact  => False,
+         Compact_Offset => 0,
          Chunk_Dims  => [1 => 2, others => 0],
          Is_Filtered => Filtered,
          Has_Shuffle => False,

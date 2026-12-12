@@ -5,7 +5,8 @@ pragma SPARK_Mode (On);
 
 package body Hdf5_Spot.Attributes is
 
-   Max_Header_Block : constant := 4096;
+   --  Header-image cap is the caller's buffer length (see
+   --  Hdf5_Spot.Max_Header_Image for the convenience default).
    --  Object header blocks above this are Unsupported (same cap as
    --  the Groups reader, so every walk fits its chunk).
 
@@ -85,6 +86,8 @@ package body Hdf5_Spot.Attributes is
       Space_Off  : out Natural;
       Space_Size : out Natural;
       Data_Off   : out Natural;
+      Type_Shared  : out Boolean;
+      Space_Shared : out Boolean;
       Error      : out Error_Kind)
    with
      Pre => Body_Pos >= Buf'First
@@ -118,6 +121,8 @@ package body Hdf5_Spot.Attributes is
       Type_Off := 0; Type_Size := 0;
       Space_Off := 0; Space_Size := 0;
       Data_Off := 0;
+      Type_Shared := False;
+      Space_Shared := False;
       Error := Bad_Layout;
 
       if Body_Size < 8 then
@@ -142,12 +147,15 @@ package body Hdf5_Spot.Attributes is
 
       if Version /= 1 then
          Flags := Buf (Body_Pos + 1);
-         if Flags /= 0 then
-            --  Bit 0/1: shared datatype/dataspace (a heap reference,
-            --  not an inline description). Bits 2..7: reserved.
+         if (Flags and 16#FC#) /= 0 then
+            --  Bits 2..7 are reserved. Bits 0 and 1 mark a shared
+            --  datatype/dataspace: the field is a shared-message
+            --  reference, resolved before Attr_Value_At.
             Error := Unsupported;
             return;
          end if;
+         Type_Shared := (Flags and 16#01#) /= 0;
+         Space_Shared := (Flags and 16#02#) /= 0;
       end if;
 
       NS := Natural (Get_U16_LE (Buf, Body_Pos + 2));
@@ -218,6 +226,8 @@ package body Hdf5_Spot.Attributes is
       Space_Off  : Natural;
       Space_Size : Natural;
       Data_Off   : Natural;
+      Type_Shared  : Boolean;
+      Space_Shared : Boolean;
       E          : Error_Kind;
    begin
       Name := (Len => 0, Text => [others => 0]);
@@ -226,7 +236,8 @@ package body Hdf5_Spot.Attributes is
       Locate_Fields
         (Buf, Body_Pos, Body_Size,
          Name_Off, Name_Size, Name_Len,
-         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off, E);
+         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off,
+         Type_Shared, Space_Shared, E);
       if E /= None then
          Error := E;
          return;
@@ -277,6 +288,8 @@ package body Hdf5_Spot.Attributes is
       Space_Off  : Natural;
       Space_Size : Natural;
       Data_Off   : Natural;
+      Type_Shared  : Boolean;
+      Space_Shared : Boolean;
       E          : Error_Kind;
       Raw        : Unsigned_32;
       Size       : Natural;
@@ -290,7 +303,8 @@ package body Hdf5_Spot.Attributes is
       Locate_Fields
         (Buf, Body_Pos, Body_Size,
          Name_Off, Name_Size, Name_Len,
-         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off, E);
+         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off,
+         Type_Shared, Space_Shared, E);
       if E /= None then
          Error := E;
          return;
@@ -310,6 +324,11 @@ package body Hdf5_Spot.Attributes is
       end if;
 
       Error := Unsupported;
+      if Type_Shared or else Space_Shared then
+         --  Shared references are resolved into an inline body before
+         --  this parser runs; an unresolved reference is never read.
+         return;
+      end if;
 
       --  Datatype description: same body shape as the datatype
       --  message (class/version, byte order, size). Fixed-point and
@@ -378,6 +397,152 @@ package body Hdf5_Spot.Attributes is
       Error := None;
    end Attr_Value_At;
 
+   procedure Shared_Fields
+     (Buf          : Byte_Buffer;
+      Body_Pos     : Buffer_Index;
+      Body_Size    : Natural;
+      Type_Off     : out Natural;
+      Type_Size    : out Natural;
+      Space_Off    : out Natural;
+      Space_Size   : out Natural;
+      Type_Shared  : out Boolean;
+      Space_Shared : out Boolean;
+      Error        : out Error_Kind)
+   is
+      Name_Off   : Natural;
+      Name_Size  : Natural;
+      Name_Len   : Natural;
+      Data_Off   : Natural;
+      E          : Error_Kind;
+   begin
+      Type_Off := 0;
+      Type_Size := 0;
+      Space_Off := 0;
+      Space_Size := 0;
+      Type_Shared := False;
+      Space_Shared := False;
+
+      Locate_Fields
+        (Buf, Body_Pos, Body_Size,
+         Name_Off, Name_Size, Name_Len,
+         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off,
+         Type_Shared, Space_Shared, E);
+      Error := E;
+   end Shared_Fields;
+
+   procedure Rewrite_Inline
+     (Buf        : Byte_Buffer;
+      Body_Pos   : Buffer_Index;
+      Body_Size  : Natural;
+      Type_Body  : Byte_Buffer;
+      Space_Body : Byte_Buffer;
+      Out_Buf    : out Byte_Buffer;
+      Out_Len    : out Natural;
+      Error      : out Error_Kind)
+   is
+      Name_Off   : Natural;
+      Name_Size  : Natural;
+      Name_Len   : Natural;
+      Type_Off   : Natural;
+      Type_Size  : Natural;
+      Space_Off  : Natural;
+      Space_Size : Natural;
+      Data_Off   : Natural;
+      Type_Sh    : Boolean;
+      Space_Sh   : Boolean;
+      E          : Error_Kind;
+      Data_Len   : Natural;
+      Type_Len   : constant Natural := Type_Body'Length;
+      Space_Len  : constant Natural := Space_Body'Length;
+      New_Len    : Natural;
+      Tmp        : Byte_Buffer (1 .. 512) := [others => 0];
+      O          : Buffer_Index;
+   begin
+      Out_Len := 0;
+      Out_Buf := [others => 0];
+      Error := Bad_Layout;
+
+      Locate_Fields
+        (Buf, Body_Pos, Body_Size,
+         Name_Off, Name_Size, Name_Len,
+         Type_Off, Type_Size, Space_Off, Space_Size, Data_Off,
+         Type_Sh, Space_Sh, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      if Name_Size = 0
+        or else Name_Size > Max_Attr_Name + 1
+        or else Name_Off < 8
+        or else Data_Off < 8
+        or else Data_Off > Body_Size
+      then
+         return;
+      end if;
+      Data_Len := Body_Size - Data_Off;
+      if Data_Len > Max_Attr_Data then
+         Error := Unsupported;
+         return;
+      end if;
+
+      New_Len := 9 + Name_Size + Type_Len + Space_Len + Data_Len;
+      if New_Len > Tmp'Length or else New_Len > Out_Buf'Length then
+         Error := Unsupported;
+         return;
+      end if;
+
+      --  Version 3 header: version, flags, name size, datatype size,
+      --  dataspace size, character set.
+      Tmp (1) := 3;
+      Tmp (2) := 0;
+      Tmp (3) := Unsigned_8 (Unsigned_16 (Name_Size) and 16#FF#);
+      Tmp (4) := Unsigned_8 (Shift_Right (Unsigned_16 (Name_Size), 8));
+      Tmp (5) := Unsigned_8 (Unsigned_16 (Type_Len) and 16#FF#);
+      Tmp (6) := Unsigned_8 (Shift_Right (Unsigned_16 (Type_Len), 8));
+      Tmp (7) := Unsigned_8 (Unsigned_16 (Space_Len) and 16#FF#);
+      Tmp (8) := Unsigned_8 (Shift_Right (Unsigned_16 (Space_Len), 8));
+      Tmp (9) := 0;
+
+      for I in 1 .. Name_Size loop
+         pragma Loop_Invariant (9 + Buffer_Index (I) <= 512);
+         Tmp (9 + Buffer_Index (I)) :=
+           Buf (Body_Pos + Buffer_Index (Name_Off + (I - 1)));
+      end loop;
+      for I in 1 .. Type_Len loop
+         pragma Loop_Invariant (9 + Buffer_Index (Name_Size)
+                                  + Buffer_Index (I) <= 512);
+         Tmp (9 + Buffer_Index (Name_Size) + Buffer_Index (I)) :=
+           Type_Body (Type_Body'First + (I - 1));
+      end loop;
+      for I in 1 .. Space_Len loop
+         pragma Loop_Invariant (9 + Buffer_Index (Name_Size)
+                                  + Buffer_Index (Type_Len)
+                                  + Buffer_Index (I) <= 512);
+         Tmp (9 + Buffer_Index (Name_Size) + Buffer_Index (Type_Len)
+                + Buffer_Index (I)) :=
+           Space_Body (Space_Body'First + (I - 1));
+      end loop;
+      for I in 1 .. Data_Len loop
+         pragma Loop_Invariant (9 + Buffer_Index (Name_Size)
+                                  + Buffer_Index (Type_Len)
+                                  + Buffer_Index (Space_Len)
+                                  + Buffer_Index (I) <= 512);
+         Tmp (9 + Buffer_Index (Name_Size) + Buffer_Index (Type_Len)
+                + Buffer_Index (Space_Len) + Buffer_Index (I)) :=
+           Buf (Body_Pos + Buffer_Index (Data_Off + (I - 1)));
+      end loop;
+
+      O := Out_Buf'First;
+      for I in 1 .. New_Len loop
+         pragma Loop_Invariant
+           (O + Buffer_Index (New_Len) - 1 <= Out_Buf'Last);
+         Out_Buf (O + Buffer_Index (I) - 1) := Tmp (I);
+      end loop;
+      Out_Len := New_Len;
+      Error := None;
+   end Rewrite_Inline;
+
    procedure List_Names
      (Buf     : Byte_Buffer;
       Hdr_Pos : Buffer_Index;
@@ -414,11 +579,11 @@ package body Hdf5_Spot.Attributes is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return;
       end if;
-      if Hdr_Size > Max_Header_Block - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          Error := Truncated;
          return;
       end if;
@@ -538,11 +703,11 @@ package body Hdf5_Spot.Attributes is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return;
       end if;
-      if Hdr_Size > Max_Header_Block - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          Error := Truncated;
          return;
       end if;
@@ -663,11 +828,11 @@ package body Hdf5_Spot.Attributes is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return;
       end if;
-      if Hdr_Size > Max_Header_Block - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          Error := Truncated;
          return;
       end if;

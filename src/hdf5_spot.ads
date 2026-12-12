@@ -84,6 +84,15 @@ package Hdf5_Spot is
    --  keeps decompression buffers fixed.
    Max_Stored_Chunk : constant Natural := Max_Read_Chunk + 4_096;
 
+   --  Default normalized-header image size. Measured format maximum:
+   --  a 65,776-byte v1 header or v2 chunk 0, plus the 16-byte fake
+   --  v1 prefix and 8-byte message alignment. The low-level reader
+   --  caps at the caller's buffer length instead, so callers can
+   --  choose a smaller image for a tighter memory profile; this
+   --  constant is the convenience default used by the examples, the
+   --  C API, and the high-level group routines.
+   Max_Header_Image : constant Natural := 69_632;
+
    --  Open-file table size for the C API / stream backend.
    Max_Open_Files : constant Positive := 16;
 

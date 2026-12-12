@@ -92,6 +92,13 @@ package Hdf5_Spot.Dataset is
       Data_Offset : File_Offset;
       Data_Size   : Unsigned_64;
       Is_Chunked  : Boolean;
+      Is_Compact  : Boolean;
+      Compact_Offset : Natural;
+      --  Compact datasets store their bytes inline in the layout
+      --  message. Compact_Offset is the 0-based byte offset of those
+      --  bytes from the start of the normalized header image the
+      --  view was parsed from; Data_Size is the byte count. A
+      --  compact view is never chunked and Data_Offset stays 0.
       Chunk_Dims  : Dim_Array;
       Is_Filtered : Boolean;
       Has_Shuffle : Boolean;
@@ -148,7 +155,9 @@ package Hdf5_Spot.Dataset is
    --  maxima when the flag is set; an all-ones maximum is unlimited.
    --  Permutation indices are Unsupported. The chunk should span the
    --  header block; the walk stops with Truncated if a message is
-   --  not fully inside. Messages above 1 KiB are Unsupported.
+   --  not fully inside. Messages above 1 KiB are Unsupported except a
+   --  compact layout, whose inline data is bounded by the format at
+   --  65,535 message bytes.
    procedure Locate
      (Buf     : Byte_Buffer;
       Hdr_Pos : Buffer_Index;

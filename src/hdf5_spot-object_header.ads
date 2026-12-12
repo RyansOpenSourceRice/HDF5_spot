@@ -102,9 +102,10 @@ package Hdf5_Spot.Object_Header is
       Pos : Buffer_Index;
       Len : Natural) return Boolean
    with
-     Pre => Len in 5 .. 65_536
+     Pre => Len in 5 .. Buf'Length
        and then Pos >= Buf'First
-       and then Pos + Buffer_Index (Len) - 1 <= Buf'Last
+       and then Pos <= Buf'Last
+       and then Buffer_Index (Len) <= Buf'Last - Pos + 1
        and then Buf'Last <= Buffer_Index'Last - 16_384;
 
 end Hdf5_Spot.Object_Header;

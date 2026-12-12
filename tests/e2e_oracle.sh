@@ -2,7 +2,7 @@
 # Copyright 2026 Ryan
 # SPDX-License-Identifier: Apache-2.0
 #
-# End-to-end oracle for hdf5_spot v0.15.0: build fixtures with h5import
+# End-to-end oracle for hdf5_spot v0.16.0: build fixtures with h5import
 # and h5py (including libver='latest' version-2 headers, compact and
 # dense links/attributes, every modern chunk index family, partial
 # edges, sparse fill values, and checksums), then check list_group /
@@ -1036,6 +1036,126 @@ PYBAD
   fi
 else
   echo "skip: python3+h5py absent, symbol-group oracle skipped"
+fi
+
+# ---- compact datasets and committed datatypes (v0.16.0) ----
+if command -v python3 >/dev/null 2>&1 &&
+   python3 -c "import h5py" >/dev/null 2>&1; then
+  V16="$TMP/v16"
+  if python3 "$ROOT/tests/make_v16_fixtures.py" "$V16" >/dev/null; then
+    ok "v0.16 fixture encodings"
+  else
+    no "v0.16 fixture encodings"
+  fi
+
+  for f in compact_v1 compact_v2 compact_max; do
+    python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['c'][...].tobytes())" \
+      "$V16/$f.h5" > "$V16/$f.want"
+    if "$BIN/read_dataset" "$V16/$f.h5" /c > "$V16/$f.got" &&
+       cmp -s "$V16/$f.got" "$V16/$f.want"; then
+      ok "compact read $f"
+    else
+      no "compact read $f"
+    fi
+  done
+
+  for f in committed_v1 committed_v2; do
+    python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['x'][...].tobytes())" \
+      "$V16/$f.h5" > "$V16/$f.want"
+    if "$BIN/read_dataset" "$V16/$f.h5" /x > "$V16/$f.got" &&
+       cmp -s "$V16/$f.got" "$V16/$f.want"; then
+      ok "committed dataset read $f"
+    else
+      no "committed dataset read $f"
+    fi
+    if "$BIN/list_attrs" "$V16/$f.h5" /x | grep -qx "sh"; then
+      ok "committed attribute listed $f"
+    else
+      no "committed attribute listed $f"
+    fi
+    if "$BIN/e2e_c_attr" "$V16/$f.h5" /x sh 7; then
+      ok "C committed attribute read $f"
+    else
+      no "C committed attribute read $f"
+    fi
+  done
+
+  for f in committed_dense_v1 committed_dense_v2; do
+    if [ "$("$BIN/list_attrs" "$V16/$f.h5" /x | wc -l)" -eq 12 ]; then
+      ok "dense committed attributes listed $f"
+    else
+      no "dense committed attributes listed $f"
+    fi
+    for a in a00 a05 a11; do
+      case "$a" in a00) n=0 ;; a05) n=5 ;; a11) n=11 ;; esac
+      if "$BIN/e2e_c_attr" "$V16/$f.h5" /x "$a" "$n"; then
+        ok "dense committed attribute $a $f"
+      else
+        no "dense committed attribute $a $f"
+      fi
+    done
+  done
+
+  python3 - "$V16/committed_v1.h5" "$V16" <<'PYNEG'
+import h5py, struct, sys
+src, out = sys.argv[1], sys.argv[2]
+blob = bytearray(open(src, "rb").read())
+with h5py.File(src, "r") as f:
+    addr = h5py.h5o.get_info(f["x"].id).addr
+count = struct.unpack_from("<H", blob, addr + 2)[0]
+pos = addr + 16
+dt = None
+for _ in range(count):
+    typ, size = struct.unpack_from("<HH", blob, pos)
+    if typ == 3:
+        dt = pos + 8
+        break
+    pos += 8 + size + ((-size) % 8)
+assert dt is not None
+b = bytearray(blob); b[dt] = 4
+open(out + "/shared_v4.h5", "wb").write(b)
+b = bytearray(blob); b[dt] = 3; b[dt + 1] = 1
+open(out + "/shared_sohm.h5", "wb").write(b)
+b = bytearray(blob)
+struct.pack_into("<Q", b, dt + 2, addr)
+open(out + "/shared_cycle.h5", "wb").write(b)
+PYNEG
+  for c in shared_v4 shared_sohm shared_cycle; do
+    if "$BIN/read_dataset" "$V16/$c.h5" /x 2>&1 |
+         grep -qE "UNSUPPORTED|BAD_LAYOUT|BAD_OFFSET|BAD_VERSION"; then
+      ok "corrupt shared refused ($c)"
+    else
+      no "corrupt shared refused ($c)"
+    fi
+  done
+
+  python3 - "$V16/compact_v1.h5" "$V16/compact_bad_size.h5" <<'PYCS'
+import h5py, struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+blob = bytearray(open(src, "rb").read())
+with h5py.File(src, "r") as f:
+    addr = h5py.h5o.get_info(f["c"].id).addr
+count = struct.unpack_from("<H", blob, addr + 2)[0]
+pos = addr + 16
+lay = None
+for _ in range(count):
+    typ, size = struct.unpack_from("<HH", blob, pos)
+    if typ == 8:
+        lay = pos + 8
+        break
+    pos += 8 + size + ((-size) % 8)
+assert lay is not None
+struct.pack_into("<H", blob, lay + 2, 12)
+open(dst, "wb").write(blob)
+PYCS
+  if "$BIN/read_dataset" "$V16/compact_bad_size.h5" /c 2>&1 |
+       grep -q "UNSUPPORTED"; then
+    ok "compact size mismatch refused"
+  else
+    no "compact size mismatch refused"
+  fi
+else
+  echo "skip: python3+h5py absent, compact/committed oracle skipped"
 fi
 
 echo "e2e: $pass passed, $fail failed"

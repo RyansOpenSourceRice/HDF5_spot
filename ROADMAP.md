@@ -4,7 +4,7 @@ Silver is the starting point, not the end state. Tests ship from day one.
 Each entry below moves the contract in `SPECIFICATION.md` and records the
 delta in `CHANGELOG.md` in the same change.
 
-## Works today (v0.15.0)
+## Works today (v0.16.0)
 
 - Superblock parse: versions 0/2/3, sizes of offsets/lengths 2/4/8.
   Superblock v2 write with Jenkins checksum.
@@ -13,9 +13,9 @@ delta in `CHANGELOG.md` in the same change.
   creation order), `OCHK` continuations, Jenkins chunk checksums,
   bounded normalized image.
 - Dataspace v1/v2 rank 1..8 (length-sized dims), LE integer/float
-  datatype, contiguous layout (v3/v4/v5), unfiltered/filtered chunked
-  v3 (single leaf B-tree), and modern chunk indexes v4/v5 (Single
-  Chunk and unpaged Fixed Array). Shuffle/deflate chunk filters via
+  datatype, compact, contiguous, and unfiltered/filtered chunked
+  layouts (v3/v4/v5), modern chunk indexes (Single Chunk and unpaged
+  Fixed Array), and committed datatype/dataspace references. Shuffle/deflate chunk filters via
   the C `zlib` shim (pipeline v1 and v2, mask zero, 1 MiB logical
   chunk cap), dataset locate with a validated chunk map plus stored
   sizes. Chunked reads stream through `Hdf5_Spot.Chunks` with no
@@ -63,8 +63,8 @@ delta in `CHANGELOG.md` in the same change.
   `hdf5_last_error`, `hdf5_list_names`, `hdf5_list_attrs`,
   `hdf5_attr_size`, `hdf5_read_attr`, `hdf5_write_dataset_file`,
   `hdf5_write_multi_file` (+ `include/hdf5_spot.h`).
-- AUnit suites (91 routines) via `alr test`; E2E oracle
-  (`tests/e2e_oracle.sh`, 120 checks) green against `h5import` +
+- AUnit suites (103 routines) via `alr test`; E2E oracle
+  (`tests/e2e_oracle.sh`, 142 checks) green against `h5import` +
   `h5py` fixtures, our own written files, chunked/filtered fixtures,
   and `libver='latest'` fixtures (v2 headers, compact/OCHK groups,
   track-order/times, dataspace/filter v2, Single Chunk and Fixed
@@ -78,7 +78,12 @@ delta in `CHANGELOG.md` in the same change.
   300- and 10,000-link fixtures list in lexicographic order, path
   lookup descends the B-tree by key, the C listing reports the exact
   total, and corrupt depth/node/child-level cases are refused.
-- Differential compat oracle (`tests/compat.sh`, 81 checks, CI
+- Compact datasets read their inline bytes from the caller's header
+  image (v1 and v2 headers, tested at 65,523 bytes); committed
+  datatypes resolve through the target header in both header
+  versions, including scalar and dense attributes, with corrupt/
+  SOHM/cycle negatives refused.
+- Differential compat oracle (`tests/compat.sh`, 95 checks, CI
   `compat` job) green: Ada/C/h5py producers (including latest-format
   and dense storage) crossed with our/h5dump/h5py readers, plus the
   C streaming-count check.
@@ -86,11 +91,11 @@ delta in `CHANGELOG.md` in the same change.
 
 ## Does NOT work yet
 
-Compact datasets, dense (fractal-heap) **writes**, filtered fractal
-heaps, shared header messages, compact-link groups above 256 links,
-writer multi-leaf/partial-edge/streaming chunked writes,
-big-endian data, variable-length/compound/enum datatypes, attributes
-on existing files, and symbolic links. Reads of unsupported structures return
+Dense (fractal-heap) **writes**, filtered fractal heaps, SOHM heap
+references, compact-link groups above 256 links, writer
+multi-leaf/partial-edge/streaming chunked writes, big-endian data,
+variable-length/compound/enum datatypes, attributes on existing
+files, and symbolic links. Reads of unsupported structures return
 `Unsupported`, never a misread; the writer refuses them before
 emitting a byte.
 
@@ -118,21 +123,19 @@ emitting a byte.
 - **Shared datatype/dataspace references** inside attribute
   messages.
 
-### Read coverage still to come (v0.16.0+)
+### Read coverage still to come (v0.17.0+)
 
 Each of these is one milestone, promoted from `Unsupported` only
 with its own oracle fixtures:
 
 - **Dense storage writes**: fractal-heap direct/indirect block
   emission plus version-2 B-tree insertion (v1 gap).
-- **Compact datasets**: layout v3 class 0, inline size + data at
-  `body+4`, and a `Dataset_View` inline cursor. Fixtures: h5py
-  low-level `dcpl.set_layout(h5py.h5d.COMPACT)`.
-- **Shared header messages**: committed datatype/dataspace
-  references, currently `Unsupported`. Fixtures: h5py committed
-  types and shared attribute descriptions.
+- **SOHM heap references**: shared version 3 type 1. Fixtures need a
+  libhdf5 writer with shared-message indexes enabled.
+- **Committed dataspaces**: decode/resolve is present, but libhdf5
+  2.0 has no `H5Scommit`; E2E needs a producer or a hand-built file.
 
-## Phases (v0.15.0 complete)
+## Phases (v0.16.0 complete)
 
 - v0.5.0: write path (v2 superblock + one contiguous dataset per
   file), layout planner, three structural lessons (K-sized nodes,
@@ -178,8 +181,9 @@ with its own oracle fixtures:
 - v0.15.0: old-style group parity — unbounded symbol-table cursor,
   exact count pass, key-directed path descent, C listing exact total,
   byte-derived node caps, and 300/10,000-link differential fixtures.
-- v0.16.0: read parity remainder — compact datasets and committed
-  datatype/dataspace references.
+- v0.16.0: read parity remainder — compact datasets, committed
+  datatype/dataspace references, dense shared attributes,
+  caller-buffer header caps, and the `Hdf5_Spot.Shared` decoder.
 - v0.17.0: writer scale-up — partial-edge chunks, multi-leaf/deep v1
   chunk B-tree, streaming chunk values, larger bounded metadata.
 - v0.18.0: streamed write metadata for unbounded chunk counts and

@@ -197,6 +197,8 @@ package body Hdf5_Spot.Dataset is
          Data_Offset => Data_Addr,
          Data_Size   => 0,
          Is_Chunked  => False,
+         Is_Compact  => False,
+         Compact_Offset => 0,
          Chunk_Dims  => [others => 0],
          Is_Filtered => False,
          Has_Shuffle => False,
@@ -238,6 +240,88 @@ package body Hdf5_Spot.Dataset is
       View.Data_Size := Data_Len;
       Error := None;
    end Finish_Locate;
+
+   --  Compact validation: the inline byte count must equal the
+   --  dataspace's logical size exactly, so a truncated or padded
+   --  layout can never be read as data.
+   procedure Finish_Compact_Locate
+     (Rank      : Natural;
+      Dims      : Dim_Array;
+      Max_Dims_Arr : Dim_Array;
+      Unlimited : Bool_Array;
+      D_Class   : Unsigned_8;
+      D_Size    : Natural;
+      D_BE      : Boolean;
+      Compact_At : Natural;
+      Compact_Size : Natural;
+      Fill      : Fill_Info;
+      View      : out Dataset_View;
+      Error     : out Error_Kind)
+   with
+     Pre => Rank in 1 .. Max_Dims
+       and then D_Size in 1 | 2 | 4 | 8
+       and then (D_Class = Class_Fixed_Point
+                 or else D_Class = Class_Floating)
+   is
+      Total    : Unsigned_64 := 1;
+      Data_Len : Unsigned_64;
+   begin
+      View :=
+        (Rank        => Rank,
+         Dims        => Dims,
+         Max_Dims_Arr => Max_Dims_Arr,
+         Unlimited   => Unlimited,
+         Total_Elems => 0,
+         Datatype    =>
+           (Class_Code => D_Class, Elem_Size => D_Size,
+            Big_Endian => False),
+         Data_Offset => 0,
+         Data_Size   => 0,
+         Is_Chunked  => False,
+         Is_Compact  => False,
+         Compact_Offset => 0,
+         Chunk_Dims  => [others => 0],
+         Is_Filtered => False,
+         Has_Shuffle => False,
+         Has_Deflate => False,
+         Chunk_Index => Index_None,
+         Index_Addr  => 0,
+         Index_Page_Bits => 0,
+         Chunk_Count => 0,
+         Chunk_Bytes => 0,
+         Single_Stored => 0,
+         Layout_Version => 0,
+         Fill        => Fill);
+      Error := Unsupported;
+
+      if D_BE then
+         return;
+      end if;
+
+      for D in 1 .. Max_Dims loop
+         exit when D > Rank;
+         if Dims (D) = 0
+           or else Total > Unsigned_64'Last / Dims (D)
+         then
+            return;
+         end if;
+         Total := Total * Dims (D);
+      end loop;
+
+      if Total > Unsigned_64'Last / Unsigned_64 (D_Size) then
+         return;
+      end if;
+      Data_Len := Total * Unsigned_64 (D_Size);
+      if Data_Len /= Unsigned_64 (Compact_Size) then
+         return;
+      end if;
+
+      View.Total_Elems := Total;
+      View.Data_Size := Data_Len;
+      View.Is_Compact := True;
+      View.Compact_Offset := Compact_At;
+      Error := None;
+   end Finish_Compact_Locate;
 
    --  Filter pipeline parser (kept verbatim from the v0.6.x reader).
    procedure Parse_Filter_Pipeline
@@ -507,6 +591,8 @@ package body Hdf5_Spot.Dataset is
          Data_Offset => 0,
          Data_Size   => 0,
          Is_Chunked  => False,
+         Is_Compact  => False,
+         Compact_Offset => 0,
          Chunk_Dims  => C_Dims,
          Is_Filtered => False,
          Has_Shuffle => False,
@@ -670,6 +756,9 @@ package body Hdf5_Spot.Dataset is
       Idx_Page_Bits : Natural := 0;
       Single_Stored : Unsigned_64 := 0;
       Layout_Ver   : Natural := 0;
+      Have_Compact : Boolean := False;
+      Compact_Size : Natural := 0;
+      Compact_At   : Natural := 0;
       Fill         : Fill_Info := Default_Fill;
    begin
       View :=
@@ -683,6 +772,8 @@ package body Hdf5_Spot.Dataset is
          Data_Offset => 0,
          Data_Size   => 0,
          Is_Chunked  => False,
+         Is_Compact  => False,
+         Compact_Offset => 0,
          Chunk_Dims  => [others => 0],
          Is_Filtered => False,
          Has_Shuffle => False,
@@ -716,7 +807,7 @@ package body Hdf5_Spot.Dataset is
       P := Hdr_Pos + 16;
       for M in 1 .. 64 loop
          pragma Loop_Invariant (P >= Hdr_Pos + 16);
-         pragma Loop_Invariant (P <= Hdr_Pos + 16 + 1_032 * (M - 1));
+         pragma Loop_Invariant (P <= Buf'Last + 8);
          exit when M > Natural (Msg_Count);
          --  Message header: type(2) size(2) flags(1) reserved(3).
          if P + 7 > Buf'Last then
@@ -727,8 +818,17 @@ package body Hdf5_Spot.Dataset is
          M_Size := Get_U16_LE (Buf, P + 2);
 
          if M_Size > 1_024 then
-            Error := Unsupported;
-            return;
+            --  A compact layout carries its data inline and is the
+            --  only message that may exceed the metadata guard.
+            if not (M_Type = Msg_Data_Layout
+                    and then M_Size >= 4
+                    and then P + 9 <= Buf'Last
+                    and then Buf (P + 8) in 3 .. 5
+                    and then Buf (P + 9) = Layout_Compact)
+            then
+               Error := Unsupported;
+               return;
+            end if;
          end if;
          if P + 8 + Natural (M_Size) > Buf'Last + 1 then
             Error := Truncated;
@@ -902,7 +1002,26 @@ package body Hdf5_Spot.Dataset is
             end if;
             --  Contiguous: versions 3/4/5 share the same body (class
             --  byte, then address and length).
-            if Natural (M_Size) >= 2 + S_Off
+            if Natural (M_Size) >= 4
+              and then Buf (P + 8) in 3 .. 5
+              and then Buf (P + 9) = Layout_Compact
+            then
+               --  Compact: class then a U16 byte count, data inline.
+               declare
+                  Sz : constant Unsigned_16 := Get_U16_LE (Buf, P + 10);
+               begin
+                  if Natural (Sz) + 4 <= Natural (M_Size)
+                    and then (Natural (Sz) = 0
+                              or else P + 11
+                                + Buffer_Index (Natural (Sz))
+                                <= Buf'Last)
+                  then
+                     Have_Compact := True;
+                     Compact_Size := Natural (Sz);
+                     Compact_At := Natural ((P + 12) - Buf'First);
+                  end if;
+               end;
+            elsif Natural (M_Size) >= 2 + S_Off
               and then Buf (P + 8) in 3 .. 5
               and then Buf (P + 9) = Layout_Contiguous
             then
@@ -1182,8 +1301,10 @@ package body Hdf5_Spot.Dataset is
          end;
       end if;
 
-      if not (Have_Space and then Have_Type
-              and then (Have_Data xor Have_Chunked))
+      if not (Have_Space and then Have_Type)
+        or else (Have_Data and then (Have_Chunked or else Have_Compact))
+        or else (Have_Chunked and then Have_Compact)
+        or else not (Have_Data or else Have_Chunked or else Have_Compact)
       then
          Error := Unsupported;
          return;
@@ -1202,7 +1323,11 @@ package body Hdf5_Spot.Dataset is
          return;
       end if;
 
-      if Have_Chunked then
+      if Have_Compact then
+         Finish_Compact_Locate
+           (Rank, Dims, Max_Dims_Arr, Unlimited, D_Class, D_Size, D_BE,
+            Compact_At, Compact_Size, Fill, View, Error);
+      elsif Have_Chunked then
          Finish_Chunked_Locate
            (Rank, Dims, Max_Dims_Arr, Unlimited, D_Class, D_Size, D_BE,
             Idx_Kind, Idx_Addr, Idx_Page_Bits, Single_Stored,

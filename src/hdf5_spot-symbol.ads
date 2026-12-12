@@ -17,7 +17,10 @@ package Hdf5_Spot.Symbol is
 
    Max_Links      : constant Positive := 256;
    Max_Name_Len   : constant Positive := 256;
-   Header_Chunk   : constant Positive := 4096;
+   --  Default image size for the convenience header reads. The
+   --  low-level reader caps at the caller's buffer length; this is
+   --  the measured format maximum and matches Max_Header_Image.
+   Header_Chunk   : constant Positive := Max_Header_Image;
    Max_Tree_Nodes : constant Positive := 64;
    Max_Tree_Depth : constant Positive := 64;
    Max_Node_Bytes : constant Positive := 65_536;

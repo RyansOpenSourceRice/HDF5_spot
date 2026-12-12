@@ -7,6 +7,7 @@ with Hdf5_Spot.Filters;
 with Hdf5_Spot.Fixed_Array;
 with Hdf5_Spot.Links;
 with Hdf5_Spot.Object_Header;
+with Hdf5_Spot.Shared;
 with System.Address_To_Access_Conversions;
 with System.Storage_Elements;
 
@@ -17,6 +18,7 @@ package body Hdf5_Spot.Groups is
 
    use Hdf5_Spot.Stream_File;
    use type Dataset.Chunk_Index_Kind;
+   use type Shared.Shared_Kind;
 
    Name_Read : constant := 257;
    --  Bytes fetched per link name: longest accepted name plus NUL.
@@ -49,13 +51,362 @@ package body Hdf5_Spot.Groups is
       Read_At (H, Addr, Buf (Buf'First .. Buf'First + Len - 1), Error);
    end Read_Exact;
 
+   --  Fetch one inline message body from a committed target object
+   --  header. Committed datatypes/dataspaces may chain; Max_Depth cuts
+   --  cycles. The target image uses the default Max_Header_Image
+   --  buffer (committed descriptions are small); a target message
+   --  larger than the caller's Body buffer is Unsupported.
+   procedure Fetch_Committed_Body
+     (H      : Handle;
+      S_Off  : Natural;
+      S_Len  : Natural;
+      Addr   : File_Offset;
+      Want   : Unsigned_16;
+      Depth  : Natural;
+      Out_Body : out Byte_Buffer;
+      Body_Len : out Natural;
+      Error  : out Error_Kind)
+   is
+      Target : Byte_Buffer (1 .. Max_Header_Image);
+      Last   : Natural;
+      P      : Buffer_Index;
+      Cnt    : Unsigned_16;
+      T      : Natural;
+      S      : Natural;
+      F      : Unsigned_8;
+      E      : Error_Kind;
+      Info   : Shared.Shared_Info;
+   begin
+      Body_Len := 0;
+      Error := Unsupported;
+      if Depth > Shared.Max_Depth then
+         return;
+      end if;
+      Read_Header (H, Addr, S_Off, S_Len, Target, Last, E,
+                   Shared_Depth => Depth);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      Cnt := Get_U16_LE (Target, Target'First + 2);
+      P := Target'First + 16;
+      for M in 1 .. 64 loop
+         exit when M > Natural (Cnt);
+         if P + 8 > Buffer_Index (Last) then
+            Error := Bad_Layout;
+            return;
+         end if;
+         T := Natural (Get_U16_LE (Target, P));
+         S := Natural (Get_U16_LE (Target, P + 2));
+         F := Target (P + 4);
+         if T = Natural (Want) then
+            if S = 0 then
+               Error := Bad_Layout;
+               return;
+            end if;
+            if (F and 16#02#) /= 0 then
+               Shared.Parse
+                 (Target, P + 8, S, S_Off, S_Len, Info, E);
+               if E /= None then
+                  Error := E;
+                  return;
+               end if;
+               if Info.Kind /= Shared.Shared_Committed then
+                  Error := Unsupported;
+                  return;
+               end if;
+               Fetch_Committed_Body
+                 (H, S_Off, S_Len, Info.Addr, Want, Depth + 1,
+                  Out_Body, Body_Len, E);
+               return;
+            end if;
+            if S > Out_Body'Length then
+               Error := Unsupported;
+               return;
+            end if;
+            if P + 8 + Buffer_Index (S) - 1 > Buffer_Index (Last) then
+               Error := Bad_Layout;
+               return;
+            end if;
+            for I in 1 .. S loop
+               Out_Body (Out_Body'First + Buffer_Index (I) - 1) :=
+                 Target (P + Buffer_Index (7 + I));
+            end loop;
+            Body_Len := S;
+            Error := None;
+            return;
+         end if;
+         declare
+            Adv : constant Natural :=
+              8 + S + ((-(Integer (S))) mod 8);
+         begin
+            P := P + Buffer_Index (Adv);
+         end;
+      end loop;
+      Error := Bad_Layout;
+   end Fetch_Committed_Body;
+
+   --  Resolve an attribute body's shared datatype/dataspace fields
+   --  into one inline version-3 body. Structural=false and Rewritten=
+   --  false means the body has no shared fields; the caller uses the
+   --  original bytes. Structural=true means the body did not parse
+   --  structurally and should also be passed through raw, so the
+   --  listing/value parsers report the honest error.
+   procedure Resolve_Shared_Attribute
+     (H          : Handle;
+      S_Off      : Natural;
+      S_Len      : Natural;
+      Depth      : Natural;
+      Buf        : Byte_Buffer;
+      Body_Pos   : Buffer_Index;
+      Body_Size  : Natural;
+      Out_Buf    : in out Byte_Buffer;
+      Out_Len    : out Natural;
+      Rewritten  : out Boolean;
+      Structural : out Boolean;
+      Error      : out Error_Kind)
+   is
+      Info     : Shared.Shared_Info;
+      E        : Error_Kind;
+      T_Off    : Natural;
+      T_Size   : Natural;
+      S_Off_A  : Natural;
+      S_Size   : Natural;
+      T_Shared : Boolean;
+      S_Shared : Boolean;
+      Type_Body : Byte_Buffer
+        (1 .. Attributes.Max_Dtype_Size) := [others => 0];
+      Type_Len  : Natural := 0;
+      Space_Body : Byte_Buffer
+        (1 .. Attributes.Max_Dspace_Size) := [others => 0];
+      Space_Len : Natural := 0;
+      R_Len     : Natural;
+   begin
+      Out_Len := 0;
+      Rewritten := False;
+      Structural := False;
+      Error := None;
+
+      Attributes.Shared_Fields
+        (Buf, Body_Pos, Body_Size,
+         T_Off, T_Size, S_Off_A, S_Size, T_Shared, S_Shared, E);
+      if E /= None then
+         Structural := True;
+         Error := E;
+         return;
+      end if;
+      if not (T_Shared or S_Shared) then
+         return;
+      end if;
+
+      if T_Shared then
+         if T_Size < 2 then
+            Error := Bad_Layout;
+            return;
+         end if;
+         Shared.Parse
+           (Buf, Body_Pos + Buffer_Index (T_Off), T_Size,
+            S_Off, S_Len, Info, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Info.Kind /= Shared.Shared_Committed then
+            Error := Unsupported;
+            return;
+         end if;
+         Fetch_Committed_Body
+           (H, S_Off, S_Len, Info.Addr, Msg_Datatype, Depth + 1,
+            Type_Body, Type_Len, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      else
+         if T_Size > Type_Body'Length then
+            Error := Unsupported;
+            return;
+         end if;
+         for I in 1 .. T_Size loop
+            Type_Body (Buffer_Index (I)) :=
+              Buf (Body_Pos + Buffer_Index (T_Off + (I - 1)));
+         end loop;
+         Type_Len := T_Size;
+      end if;
+
+      if S_Shared then
+         if S_Size < 2 then
+            Error := Bad_Layout;
+            return;
+         end if;
+         Shared.Parse
+           (Buf, Body_Pos + Buffer_Index (S_Off_A), S_Size,
+            S_Off, S_Len, Info, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Info.Kind /= Shared.Shared_Committed then
+            Error := Unsupported;
+            return;
+         end if;
+         Fetch_Committed_Body
+           (H, S_Off, S_Len, Info.Addr, Msg_Dataspace, Depth + 1,
+            Space_Body, Space_Len, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      else
+         if S_Size > Space_Body'Length then
+            Error := Unsupported;
+            return;
+         end if;
+         for I in 1 .. S_Size loop
+            Space_Body (Buffer_Index (I)) :=
+              Buf (Body_Pos + Buffer_Index (S_Off_A + (I - 1)));
+         end loop;
+         Space_Len := S_Size;
+      end if;
+
+      Attributes.Rewrite_Inline
+        (Buf, Body_Pos, Body_Size,
+         Type_Body (1 .. Buffer_Index (Type_Len)),
+         Space_Body (1 .. Buffer_Index (Space_Len)),
+         Out_Buf, R_Len, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+      if R_Len > Out_Buf'Length then
+         Error := Unsupported;
+         return;
+      end if;
+      Out_Len := R_Len;
+      Rewritten := True;
+   end Resolve_Shared_Attribute;
+
+   --  Append one normalized message to the v1-shaped image, resolving
+   --  shared message bodies and shared attribute fields first. The
+   --  image gets the resolved inline body and a message size that
+   --  matches it, so Dataset/Attributes/Links never see a reference.
+   procedure Append_Message
+     (H          : Handle;
+      S_Off      : Natural;
+      S_Len      : Natural;
+      Depth      : Natural;
+      Stage      : Byte_Buffer;
+      Body_Pos   : Buffer_Index;
+      Body_Size  : Natural;
+      M_Type     : Unsigned_16;
+      Msg_Flags  : Unsigned_8;
+      Buf        : in out Byte_Buffer;
+      Base       : Buffer_Index;
+      Img_Used   : in out Natural;
+      Msg_N      : in out Natural;
+      Error      : out Error_Kind)
+   is
+      Info      : Shared.Shared_Info;
+      E         : Error_Kind;
+      Tmp       : Byte_Buffer (1 .. 512) := [others => 0];
+      Tmp_Len   : Natural := 0;
+      In_Stage  : Boolean := True;
+      Src_Len   : Natural := Body_Size;
+      Did       : Boolean;
+      Struct    : Boolean;
+      Need      : Natural;
+      Adv       : Natural;
+      Img_At    : Buffer_Index;
+   begin
+      Error := Bad_Layout;
+
+      if (Msg_Flags and 16#02#) /= 0 then
+         --  Message-level shared record.
+         if M_Type /= Msg_Datatype and then M_Type /= Msg_Dataspace then
+            Error := Unsupported;
+            return;
+         end if;
+         if Body_Size < 2 then
+            Error := Bad_Layout;
+            return;
+         end if;
+         Shared.Parse
+           (Stage, Body_Pos, Body_Size, S_Off, S_Len, Info, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Info.Kind /= Shared.Shared_Committed then
+            Error := Unsupported;
+            return;
+         end if;
+         Fetch_Committed_Body
+           (H, S_Off, S_Len, Info.Addr, M_Type, Depth + 1,
+            Tmp, Tmp_Len, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         In_Stage := False;
+         Src_Len := Tmp_Len;
+
+      elsif M_Type = Msg_Attribute then
+         Resolve_Shared_Attribute
+           (H, S_Off, S_Len, Depth, Stage, Body_Pos, Body_Size,
+            Tmp, Tmp_Len, Did, Struct, E);
+         if Struct then
+            null;  --  pass the raw body through; parsers report it
+         elsif E /= None then
+            Error := E;
+            return;
+         elsif Did then
+            In_Stage := False;
+            Src_Len := Tmp_Len;
+         end if;
+      end if;
+
+      Need := 8 + Src_Len;
+      Adv := Need + ((-(Integer (Src_Len))) mod 8);
+      if Msg_N = 64 or else Img_Used + Adv > Buf'Length - 16 then
+         Error := Unsupported;
+         return;
+      end if;
+      Img_At := Base + Buffer_Index (16 + Img_Used);
+      Buf (Img_At) := Unsigned_8 (M_Type and 16#FF#);
+      Buf (Img_At + 1) := 0;
+      Buf (Img_At + 2) := Unsigned_8 (Src_Len mod 256);
+      Buf (Img_At + 3) := Unsigned_8 (Src_Len / 256);
+      Buf (Img_At + 4) := Msg_Flags and not 16#02#;
+      Buf (Img_At + 5) := 0;
+      Buf (Img_At + 6) := 0;
+      Buf (Img_At + 7) := 0;
+      if In_Stage then
+         for I in 1 .. Src_Len loop
+            Buf (Img_At + Buffer_Index (7 + I)) :=
+              Stage (Body_Pos + Buffer_Index (I) - 1);
+         end loop;
+      else
+         for I in 1 .. Src_Len loop
+            Buf (Img_At + Buffer_Index (7 + I)) :=
+              Tmp (Buffer_Index (I));
+         end loop;
+      end if;
+      for I in Src_Len + 1 .. Adv - 8 loop
+         Buf (Img_At + Buffer_Index (7 + I)) := 0;
+      end loop;
+      Img_Used := Img_Used + Adv;
+      Msg_N := Msg_N + 1;
+      Error := None;
+   end Append_Message;
+
    --  Read a version-2 object header (OHDR) and its OCHK continuation
    --  blocks into the same normalized v1-shaped image the version-1
    --  path produces. Every chunk checksum is verified. Packed
    --  4-byte message headers (plus the optional 2-byte creation
    --  order) are expanded to the 8-byte aligned form; NIL messages
-   --  are dropped and continuations are queued. Over-cap images,
-   --  deeper chains, and shared messages are Unsupported.
+   --  are dropped and continuations are queued. The image cap is the
+   --  caller's Buf'Length; shared bodies are resolved inline.
    procedure Read_Header_V2
      (H           : Handle;
       Header_Addr : File_Offset;
@@ -63,11 +414,10 @@ package body Hdf5_Spot.Groups is
       S_Len       : Natural;
       Buf         : out Byte_Buffer;
       Last        : out Natural;
-      Error       : out Error_Kind)
+      Error       : out Error_Kind;
+      Shared_Depth : Natural)
    is
       Head  : Byte_Buffer (1 .. 40) := [others => 0];
-      Stage : Byte_Buffer (1 .. Buffer_Index (Header_Chunk)) :=
-        [others => 0];
       Info  : Object_Header.Prefix_Info;
       Prefix_Len : Natural;
       Total      : Natural;
@@ -81,7 +431,8 @@ package body Hdf5_Spot.Groups is
       Base       : Buffer_Index;
 
       procedure Walk
-        (Start_Pos : Natural;
+        (Stage     : Byte_Buffer;
+         Start_Pos : Natural;
          End_Pos   : Natural;
          Corder    : Boolean)
       is
@@ -119,7 +470,7 @@ package body Hdf5_Spot.Groups is
                   then
                      Error := Bad_Offset;
                      return;
-                  elsif Len > Unsigned_64 (Header_Chunk) then
+                  elsif Len > Unsigned_64 (Buf'Length) then
                      Error := Unsupported;
                      return;
                   elsif Q_N = Max_Chain_Blocks then
@@ -134,43 +485,14 @@ package body Hdf5_Spot.Groups is
             elsif Msg.M_Type = 0 then
                null;
             else
-               if (Msg.Flags and 16#02#) /= 0 then
-                  --  Shared message: the body is a location, not the
-                  --  message itself.
-                  Error := Unsupported;
+               Append_Message
+                 (H, S_Off, S_Len, Shared_Depth, Stage,
+                  Msg.Data_At, Msg.Size, Msg.M_Type, Msg.Flags,
+                  Buf, Base, Img_Used, Msg_N, WE);
+               if WE /= None then
+                  Error := WE;
                   return;
                end if;
-               declare
-                  Adv : constant Integer :=
-                    8 + Integer (Msg.Size)
-                    + ((-(Integer (Msg.Size))) mod 8);
-                  Img_At : constant Buffer_Index :=
-                    Base + Buffer_Index (16 + Img_Used);
-               begin
-                  if Msg_N = 64
-                    or else Img_Used + Adv > Buf'Length - 16
-                  then
-                     Error := Unsupported;
-                     return;
-                  end if;
-                  Buf (Img_At) := Unsigned_8 (Msg.M_Type and 16#FF#);
-                  Buf (Img_At + 1) := 0;
-                  Buf (Img_At + 2) := Unsigned_8 (Msg.Size mod 256);
-                  Buf (Img_At + 3) := Unsigned_8 (Msg.Size / 256);
-                  Buf (Img_At + 4) := Msg.Flags;
-                  Buf (Img_At + 5) := 0;
-                  Buf (Img_At + 6) := 0;
-                  Buf (Img_At + 7) := 0;
-                  for I in 1 .. Msg.Size loop
-                     Buf (Img_At + Buffer_Index (7 + I)) :=
-                       Stage (Msg.Data_At + Buffer_Index (I) - 1);
-                  end loop;
-                  for I in Msg.Size + 1 .. Adv - 8 loop
-                     Buf (Img_At + Buffer_Index (7 + I)) := 0;
-                  end loop;
-                  Img_Used := Img_Used + Adv;
-                  Msg_N := Msg_N + 1;
-               end;
             end if;
             P := Msg.Next;
             exit when P > Buffer_Index (End_Pos);
@@ -246,30 +568,34 @@ package body Hdf5_Spot.Groups is
       end;
 
       Total := Info.Total_Length;
-      if Total < Prefix_Len + 4 or else Total > Header_Chunk then
+      if Total < Prefix_Len + 4 or else Total > Buf'Length then
          Error := Unsupported;
          return;
       end if;
-      for I in 1 .. Prefix_Len loop
-         Stage (Buffer_Index (I)) := Head (Buffer_Index (I));
-      end loop;
-      Read_Exact
-        (H, Header_Addr + File_Offset (Prefix_Len),
-         Stage (Buffer_Index (Prefix_Len + 1) .. Buffer_Index (Total)),
-         Total - Prefix_Len, E);
-      if E /= None then
-         Error := E;
-         return;
-      end if;
-      if not Object_Header.Checksum_OK (Stage, Stage'First, Total) then
-         Error := Bad_Checksum;
-         return;
-      end if;
-      Error := None;
-      Walk (Prefix_Len + 1, Total - 4, Info.Has_Creation_Order);
-      if Error /= None then
-         return;
-      end if;
+      declare
+         Stage : Byte_Buffer (1 .. Buffer_Index (Total));
+      begin
+         for I in 1 .. Prefix_Len loop
+            Stage (Buffer_Index (I)) := Head (Buffer_Index (I));
+         end loop;
+         Read_Exact
+           (H, Header_Addr + File_Offset (Prefix_Len),
+            Stage (Buffer_Index (Prefix_Len + 1) .. Buffer_Index (Total)),
+            Total - Prefix_Len, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if not Object_Header.Checksum_OK (Stage, Stage'First, Total) then
+            Error := Bad_Checksum;
+            return;
+         end if;
+         Error := None;
+         Walk (Stage, Prefix_Len + 1, Total - 4, Info.Has_Creation_Order);
+         if Error /= None then
+            return;
+         end if;
+      end;
 
       while Q_I <= Q_N loop
          declare
@@ -278,31 +604,34 @@ package body Hdf5_Spot.Groups is
             if Len < 8 then
                Error := Bad_Offset;
                return;
-            elsif Len > Header_Chunk then
+            elsif Len > Buf'Length then
                Error := Unsupported;
                return;
             end if;
-            Read_Exact
-              (H, Q_Addr (Q_I), Stage (1 .. Buffer_Index (Len)), Len, E);
-            if E /= None then
-               Error := E;
-               return;
-            end if;
-            if Stage (1 .. 4) /= Object_Header.Chunk_Magic then
-               Error := Bad_Signature;
-               return;
-            end if;
-            if not Object_Header.Checksum_OK
-              (Stage, Stage'First, Len)
-            then
-               Error := Bad_Checksum;
-               return;
-            end if;
-            Error := None;
-            Walk (5, Len - 4, Info.Has_Creation_Order);
-            if Error /= None then
-               return;
-            end if;
+            declare
+               Stage : Byte_Buffer (1 .. Buffer_Index (Len));
+            begin
+               Read_Exact (H, Q_Addr (Q_I), Stage, Len, E);
+               if E /= None then
+                  Error := E;
+                  return;
+               end if;
+               if Stage (1 .. 4) /= Object_Header.Chunk_Magic then
+                  Error := Bad_Signature;
+                  return;
+               end if;
+               if not Object_Header.Checksum_OK
+                 (Stage, Stage'First, Len)
+               then
+                  Error := Bad_Checksum;
+                  return;
+               end if;
+               Error := None;
+               Walk (Stage, 5, Len - 4, Info.Has_Creation_Order);
+               if Error /= None then
+                  return;
+               end if;
+            end;
          end;
          Q_I := Q_I + 1;
       end loop;
@@ -335,8 +664,9 @@ package body Hdf5_Spot.Groups is
    --  into a single normalized image: a fake v1 prefix (version 1,
    --  message count, message-area size) then 8-byte aligned
    --  messages, continuation messages consumed. Version-1 and
-   --  version-2 headers are both accepted; over-cap images and deeper
-   --  chains are Unsupported; short reads are Io_Error.
+   --  version-2 headers are both accepted; the image cap is the
+   --  caller's Buf'Length; short reads are Io_Error. Shared bodies
+   --  are resolved inline.
    procedure Read_Header
      (H           : Handle;
       Header_Addr : File_Offset;
@@ -344,10 +674,10 @@ package body Hdf5_Spot.Groups is
       S_Len       : Natural;
       Buf         : out Byte_Buffer;
       Last        : out Natural;
-      Error       : out Error_Kind)
+      Error       : out Error_Kind;
+      Shared_Depth : Natural := 0)
    is
       Prefix   : Byte_Buffer (1 .. 16);
-      Stage    : Byte_Buffer (1 .. Buffer_Index (Header_Chunk));
       Hdr_Size : Unsigned_32;
       Base     : Buffer_Index;
       Img_Used : Natural := 0;
@@ -364,6 +694,10 @@ package body Hdf5_Spot.Groups is
       Last := Natural (Buf'First) - 1;
       Error := Io_Error;
       if Buf'Length < 24 then
+         Error := Bad_Offset;
+         return;
+      end if;
+      if not Valid_Sizes (S_Off, S_Len) then
          Error := Bad_Offset;
          return;
       end if;
@@ -388,7 +722,8 @@ package body Hdf5_Spot.Groups is
             end if;
             if Prefix (1 .. 4) = Object_Header.Header_Magic then
                Read_Header_V2
-                 (H, Header_Addr, S_Off, S_Len, Buf, Last, Error);
+                 (H, Header_Addr, S_Off, S_Len, Buf, Last, Error,
+                  Shared_Depth);
                return;
             end if;
             Read_Exact (H, Cur_Addr + 8, Prefix (9 .. 16), 8, E);
@@ -401,7 +736,7 @@ package body Hdf5_Spot.Groups is
                return;
             end if;
             Hdr_Size := Get_U32_LE (Prefix, 9);
-            if Hdr_Size > Unsigned_32 (Header_Chunk - 16) then
+            if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
                Error := Unsupported;
                return;
             end if;
@@ -413,102 +748,97 @@ package body Hdf5_Spot.Groups is
             Cur_Len := Natural (Hdr_Size);
             First := False;
          end if;
-         if Cur_Len > 0 then
-            Read_Exact
-              (H, Cur_Addr,
-               Stage (Stage'First .. Stage'First + Cur_Len - 1),
-               Cur_Len, E);
-            if E /= None then
-               Error := E;
-               return;
-            end if;
-         end if;
 
-         --  Walk the block: copy plain messages into the image,
-         --  queue continuation targets.
          declare
-            P : Natural := 1;
+            Stage : Byte_Buffer (1 .. Buffer_Index (Cur_Len));
          begin
-            while P <= Cur_Len loop
-               if P + 7 > Cur_Len then
-                  Error := Truncated;
+            if Cur_Len > 0 then
+               Read_Exact (H, Cur_Addr, Stage, Cur_Len, E);
+               if E /= None then
+                  Error := E;
                   return;
                end if;
-               declare
-                  T    : constant Unsigned_16 :=
-                    Get_U16_LE (Stage, Stage'First + (P - 1));
-                  S    : constant Unsigned_16 :=
-                    Get_U16_LE (Stage, Stage'First + (P + 1));
-                  Need : constant Natural := 8 + Natural (S);
-                  Adv  : constant Natural :=
-                    Need + ((-(Integer (S))) mod 8);
-               begin
-                  if Natural (S) > Header_Chunk then
-                     Error := Unsupported;
-                     return;
-                  end if;
-                  if P + Need - 1 > Cur_Len then
+            end if;
+
+            --  Walk the block: append plain messages, queue
+            --  continuation targets.
+            declare
+               P : Natural := 1;
+            begin
+               while P <= Cur_Len loop
+                  if P + 7 > Cur_Len then
                      Error := Truncated;
                      return;
                   end if;
-                  if T = Msg_Continuation then
-                     if Natural (S) < S_Off + S_Len then
-                        Error := Bad_Offset;
+                  declare
+                     T    : constant Unsigned_16 :=
+                       Get_U16_LE (Stage, Stage'First + (P - 1));
+                     S    : constant Unsigned_16 :=
+                       Get_U16_LE (Stage, Stage'First + (P + 1));
+                     Fl   : constant Unsigned_8 :=
+                       Stage (Stage'First + (P + 3));
+                     Need : constant Natural := 8 + Natural (S);
+                     Adv  : constant Natural :=
+                       Need + ((-(Integer (S))) mod 8);
+                  begin
+                     if Natural (S) > Buf'Length then
+                        Error := Unsupported;
                         return;
                      end if;
-                     declare
-                        Off : constant Unsigned_64 :=
-                          Get_Offset_LE
-                            (Stage, Stage'First + (P + 7), S_Off);
-                        Len : constant Unsigned_64 :=
-                          Get_Offset_LE
-                            (Stage, Stage'First + (P + 7 + S_Off),
-                             S_Len);
-                     begin
-                        if Len = 0 then
-                           null;
-                        elsif Off = Unsigned_64'Last
-                          or else Len > Unsigned_64 (Header_Chunk)
-                          or else Off > Unsigned_64'Last - Len
-                        then
+                     if P + Need - 1 > Cur_Len then
+                        Error := Truncated;
+                        return;
+                     end if;
+                     if T = Msg_Continuation then
+                        if Natural (S) < S_Off + S_Len then
                            Error := Bad_Offset;
                            return;
-                        else
-                           if Q_N = Max_Chain_Blocks then
-                              Error := Unsupported;
-                              return;
-                           end if;
-                           Q_N := Q_N + 1;
-                           Q_Addr (Q_N) := Off;
-                           Q_Len (Q_N) := Natural (Len);
                         end if;
-                     end;
-                  elsif T = 16#0000# then
-                     --  NIL padding carries no info; drop it so the
-                     --  parser never sees large pad messages.
-                     null;
-                  else
-                     if Msg_N = 64 then
-                        Error := Unsupported;
-                        return;
+                        declare
+                           Off : constant Unsigned_64 :=
+                             Get_Offset_LE
+                               (Stage, Stage'First + (P + 7), S_Off);
+                           Len : constant Unsigned_64 :=
+                             Get_Offset_LE
+                               (Stage, Stage'First + (P + 7 + S_Off),
+                                S_Len);
+                        begin
+                           if Len = 0 then
+                              null;
+                           elsif Off = Unsigned_64'Last
+                             or else Len > Unsigned_64 (Buf'Length)
+                             or else Off > Unsigned_64'Last - Len
+                           then
+                              Error := Bad_Offset;
+                              return;
+                           else
+                              if Q_N = Max_Chain_Blocks then
+                                 Error := Unsupported;
+                                 return;
+                              end if;
+                              Q_N := Q_N + 1;
+                              Q_Addr (Q_N) := Off;
+                              Q_Len (Q_N) := Natural (Len);
+                           end if;
+                        end;
+                     elsif T = 16#0000# then
+                        --  NIL padding carries no info; drop it so the
+                        --  parser never sees large pad messages.
+                        null;
+                     else
+                        Append_Message
+                          (H, S_Off, S_Len, Shared_Depth, Stage,
+                           Stage'First + (P + 7), Natural (S), T, Fl,
+                           Buf, Base, Img_Used, Msg_N, E);
+                        if E /= None then
+                           Error := E;
+                           return;
+                        end if;
                      end if;
-                     if Img_Used + Adv > Buf'Length - 16 then
-                        Error := Unsupported;
-                        return;
-                     end if;
-                     for I in 0 .. Need - 1 loop
-                        Buf (Base + 16 + Img_Used + I) :=
-                          Stage (Stage'First + (P - 1) + I);
-                     end loop;
-                     for I in Need .. Adv - 1 loop
-                        Buf (Base + 16 + Img_Used + I) := 0;
-                     end loop;
-                     Img_Used := Img_Used + Adv;
-                     Msg_N := Msg_N + 1;
-                  end if;
-                  P := P + Adv;
-               end;
-            end loop;
+                     P := P + Adv;
+                  end;
+               end loop;
+            end;
          end;
 
          exit when Q_I > Q_N;
@@ -1986,8 +2316,28 @@ package body Hdf5_Spot.Groups is
                   Error := Not_Found;
                   return;
                end if;
-               Attributes.Attr_Value_At
-                 (Obj, 1, OL, Cl, ES, DP, DL, DE);
+               declare
+                  Alt   : Byte_Buffer
+                    (1 .. Buffer_Index (Attributes.Max_Attr_Msg)) :=
+                    [others => 0];
+                  ALen  : Natural;
+                  Did   : Boolean;
+                  Struct : Boolean;
+               begin
+                  Resolve_Shared_Attribute
+                    (H, S_Off, S_Len, 0, Obj, 1, OL,
+                     Alt, ALen, Did, Struct, DE);
+                  if Struct then
+                     Attributes.Attr_Value_At
+                       (Obj, 1, OL, Cl, ES, DP, DL, DE);
+                  elsif DE = None and then Did then
+                     Attributes.Attr_Value_At
+                       (Alt, 1, ALen, Cl, ES, DP, DL, DE);
+                  elsif DE = None then
+                     Attributes.Attr_Value_At
+                       (Obj, 1, OL, Cl, ES, DP, DL, DE);
+                  end if;
+               end;
                if DE /= None then
                   Error := DE;
                   return;
@@ -2088,19 +2438,50 @@ package body Hdf5_Spot.Groups is
                   Error := Not_Found;
                   return;
                end if;
-               Attributes.Attr_Value_At
-                 (Obj, 1, OL, Cl, ES, DP, DL, DE);
+               declare
+                  Alt   : Byte_Buffer
+                    (1 .. Buffer_Index (Attributes.Max_Attr_Msg)) :=
+                    [others => 0];
+                  ALen  : Natural;
+                  Did   : Boolean;
+                  Struct : Boolean;
+                  From_Alt : Boolean := False;
+               begin
+                  Resolve_Shared_Attribute
+                    (H, S_Off, S_Len, 0, Obj, 1, OL,
+                     Alt, ALen, Did, Struct, DE);
+                  if Struct then
+                     Attributes.Attr_Value_At
+                       (Obj, 1, OL, Cl, ES, DP, DL, DE);
+                  elsif DE = None and then Did then
+                     Attributes.Attr_Value_At
+                       (Alt, 1, ALen, Cl, ES, DP, DL, DE);
+                     From_Alt := True;
+                  elsif DE = None then
+                     Attributes.Attr_Value_At
+                       (Obj, 1, OL, Cl, ES, DP, DL, DE);
+                  end if;
+
+                  if DE = None then
+                     if DL > Value'Length then
+                        Error := No_Space;
+                        return;
+                     end if;
+                     for I in 1 .. DL loop
+                        if From_Alt then
+                           Value (Value'First + (I - 1)) :=
+                             Alt (DP + (I - 1));
+                        else
+                           Value (Value'First + (I - 1)) :=
+                             Obj (DP + (I - 1));
+                        end if;
+                     end loop;
+                  end if;
+               end;
                if DE /= None then
                   Error := DE;
                   return;
                end if;
-               if DL > Value'Length then
-                  Error := No_Space;
-                  return;
-               end if;
-               for I in 1 .. DL loop
-                  Value (Value'First + (I - 1)) := Obj (DP + (I - 1));
-               end loop;
                Len := DL;
                Error := None;
                return;

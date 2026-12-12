@@ -24,10 +24,17 @@ package Hdf5_Spot.Dataset_Stream is
    generic
       with procedure Put (Data : Byte_Buffer);
    procedure Read
-     (H     : Stream_File.Handle;
-      View  : Dataset.Dataset_View;
-      S_Off : Natural;
-      S_Len : Natural;
-      Error : out Error_Kind);
+     (H            : Stream_File.Handle;
+      View         : Dataset.Dataset_View;
+      Header_Image : Byte_Buffer;
+      S_Off        : Natural;
+      S_Len        : Natural;
+      Error        : out Error_Kind)
+   with
+     Pre => Header_Image'Last <= Buffer_Index'Last - 16_384;
+   --  Header_Image is the normalized image the view was parsed from.
+   --  Compact datasets read their inline bytes from it (at
+   --  View.Compact_Offset); contiguous and chunked datasets ignore it,
+   --  but callers must still pass a buffer with at least one byte.
 
 end Hdf5_Spot.Dataset_Stream;

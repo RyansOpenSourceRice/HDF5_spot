@@ -50,11 +50,11 @@ package body Hdf5_Spot.Links is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return;
       end if;
-      if Hdr_Size > 4096 - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          Error := Truncated;
          return;
       end if;
@@ -76,7 +76,7 @@ package body Hdf5_Spot.Links is
             Error := Unsupported;
             return;
          end if;
-         if Natural (M_Size) > 4096 then
+         if Natural (M_Size) > Buf'Length then
             Error := Unsupported;
             return;
          end if;
@@ -353,6 +353,13 @@ package body Hdf5_Spot.Links is
          Error := No_Space;
          return;
       end if;
+      if Natural (Buf'Last) < S_Off
+        or else Base + Natural (NLen)
+          > Natural (Buf'Last) - S_Off + 1
+      then
+         Error := Bad_Layout;
+         return;
+      end if;
       for C in 1 .. Natural (NLen) loop
          Name (Name'First + C - 1) :=
            Character'Val (Buf (Buffer_Index (Base + C - 1)));
@@ -406,11 +413,11 @@ package body Hdf5_Spot.Links is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return;
       end if;
-      if Hdr_Size > 4096 - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          Error := Truncated;
          return;
       end if;

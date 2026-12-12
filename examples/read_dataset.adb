@@ -27,7 +27,7 @@ procedure Read_Dataset is
    Head  : Byte_Buffer (1 .. 512) := [others => 0];
    Super : Superblock_View;
    Addr  : File_Offset;
-   Hdr   : Byte_Buffer (1 .. 4096) := [others => 0];
+   Hdr   : Byte_Buffer (1 .. Max_Header_Image) := [others => 0];
    Hdr_Total : Natural;
    View  : Dataset_View;
    Out_S : Ada.Text_IO.Text_Streams.Stream_Access;
@@ -98,7 +98,8 @@ begin
 
    Out_S := Ada.Text_IO.Text_Streams.Stream (Standard_Output);
    Stream_Dataset
-     (H, View, Super.Size_Of_Offsets, Super.Size_Of_Lengths, Error);
+     (H, View, Hdr (Hdr'First .. Hdr_Total),
+      Super.Size_Of_Offsets, Super.Size_Of_Lengths, Error);
    Hdf5_Spot.Stream_File.Close (H);
    if Error /= None then
       Put_Line (Standard_Error, "dataset: " & Error'Image);

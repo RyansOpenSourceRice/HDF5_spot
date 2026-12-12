@@ -152,11 +152,11 @@ package body Hdf5_Spot.Object_Header is
       if Msg_Count = 0 or else Msg_Count > 64 then
          return False;
       end if;
-      if Hdr_Size > 4096 - 16 then
+      if Hdr_Size > Unsigned_32 (Buf'Length - 16) then
          return False;
       end if;
       Total := 16 + Natural (Hdr_Size);
-      if Hdr_Pos + Buffer_Index (Total) > Buf'Last + 1 then
+      if Total > Natural (Buf'Last) - Natural (Hdr_Pos) + 1 then
          return False;
       end if;
       Hdr_End := Hdr_Pos + Buffer_Index (Total);
@@ -173,7 +173,7 @@ package body Hdf5_Spot.Object_Header is
             return True;
          end if;
          M_Size := Get_U16_LE (Buf, P + 2);
-         if Natural (M_Size) > 4096 then
+         if Natural (M_Size) > Buf'Length then
             return False;
          end if;
          if P + 8 + Natural (M_Size) > Hdr_End then
