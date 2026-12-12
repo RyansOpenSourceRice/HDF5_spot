@@ -1,4 +1,4 @@
-# DESIGN — hdf5_spot v0.15.0
+# DESIGN — hdf5_spot v0.16.0
 
 Audience: the next maintainer re-deriving the architecture. `SPECIFICATION.md`
 is the contract; this file is the reasoning. `ROADMAP.md` is the direction.
@@ -93,14 +93,15 @@ documented reason.
 `Read_At` is exact: short reads are corruption, not partial results.
 Object headers near end-of-file are shorter than any fixed window, so
 every header read is two-step — 16-byte prefix for the message-area
-size, then exactly that block (capped at 4 KiB, else Unsupported).
-The walkers additionally tolerate short chunks with `Truncated`, so a
-prefix-sized slice never misparses.
+size, then exactly that block (capped at the caller's buffer length,
+else Unsupported; `Max_Header_Image` = 69,632 is the convenience
+default). The walkers additionally tolerate short chunks with
+`Truncated`, so a prefix-sized slice never misparses.
 
 Modern writers spill messages into continuation blocks (h5py puts
 even small attribute sets and the symbol-table message there), so
-the Groups reader follows message 0x0010 (bounded: 4 blocks, image
-capped at 4 KiB) and assembles one normalized image — synthesized v1
+the Groups reader follows message 0x0010 (bounded: 8 blocks, image
+capped by the caller's buffer) and assembles one normalized image — synthesized v1
 prefix, 8-byte aligned messages — before any walk runs. Every parser
 (`Symbol`, `Dataset`, `Attributes`) therefore sees a single uniform
 shape and stays continuation-oblivious; the one choke point carries
@@ -493,9 +494,10 @@ fix (12-byte vector `0x5E4AA593`, 24-byte `0x9C0ADD53`). Two more
 real-format bugs were fixed on the way: attribute message version 3
 has a 9-byte header (one charset byte, no reserved bytes), and its
 scalar dataspace may be version 2. Attribute Info with a defined heap
-address now reports Unsupported instead of looking attribute-free.
+address now selects the dense attribute cursor instead of looking
+attribute-free.
 
-Caps stay fixed: chunk 0 plus continuations at most 4 KiB, at most
+Caps at that point: chunk 0 plus continuations at most 4 KiB, at most
 8 continuation blocks, 64 chunk
 entries, 1 MiB logical chunks, and 1 KiB message bodies. The Fixed
 Array is accepted only unpaged; a larger array needs data-block pages
@@ -603,6 +605,59 @@ zero unproved. The sampler is now project-scoped (it matches process
 paths against the repository root), so a concurrent unrelated proof
 job no longer inflates the reported peak; the project’s peak engine
 RSS was 2,181 MiB against the 6 GiB per-tool address-space cap.
+
+## Compact datasets and shared messages (v0.16.0)
+
+Measured with h5py 3.16 / HDF5 2.0 before the code was written:
+
+- A compact layout is message `0x0008`, version 3/4/5, class 0, body
+  `03 00 <U16 size> <bytes>`. The bytes sit inline in the object
+  header; there is no separate file address and no filter pipeline.
+- The largest compact payload libhdf5 writes is 65,531 bytes, but a
+  file above 65,523 bytes fails to reopen ("message not aligned"), so
+  the readable ceiling exercised by the oracle is 65,523. Creation at
+  65,532 is refused outright.
+- The largest v1 header (or v2 chunk 0) is 65,776 bytes. The
+  normalized image adds a 16-byte fake v1 prefix and 8-byte message
+  alignment, so the default image size is 69,632 bytes.
+- A dataset that uses a committed datatype stores a datatype message
+  with flags `0x03` and body `02 02 <S_Off address>` (shared version
+  2, type 2). The committed target is an object header whose datatype
+  message has flags `0x05`. The same encoding appears in v1 and v2
+  object headers.
+- A scalar attribute with a committed datatype stores attribute
+  version 2/3, body flags `0x01`, and a 10-byte type field holding
+  `02 02 <address>`; the dataspace field stays inline. Dense
+  (fractal-heap) attribute records carry the same shared field.
+- Shared version 1 is `ver+type+6 reserved+S_Len heap address+S_Off
+  header address`; version 3 adds the SOHM form (type 1, 8-byte heap
+  ID). Types are 0 unshared, 1 SOHM, 2 committed, 3 "here"
+  (libhdf5 `H5Oshared.c` / `H5Oprivate.h`).
+
+The reader normalizes every header into one v1-shaped image before a
+walker sees it, so resolution happens once, in `Groups.Read_Header`:
+message-level shared datatype/dataspace records are replaced by the
+committed target's inline body, and attribute-internal shared fields
+are rewritten to a version-3 body by `Attributes.Rewrite_Inline`.
+`Hdf5_Spot.Shared` is the pure SPARK-On decoder; `Groups` owns the
+target header read and the depth-4 cycle cut. A committed target
+header is read into one `Max_Header_Image` scratch buffer; the chain
+depth is at most four, so the recursion is bounded.
+
+The image cap is deliberately the caller's `Buf'Length`, not a
+compiled constant. `Read_Header` reads the prefix first, computes the
+declared size, and refuses only what does not fit the caller's buffer;
+`Stage` is sized per declared chunk. `Max_Header_Image = 69,632` is
+the convenience default used by the examples, the C API, and the
+high-level group routines. `Dataset_Stream.Read` takes the same image
+the caller passed to `Locate`, so a compact read is one bounded `Put`
+with no header re-read and no extra allocation, matching how jhdf and
+hdf5-pure carry compact bytes with the parsed layout and how libhdf5
+keeps the parsed header in its object cache.
+
+A cold gate after v0.16.0: flow 582 checks, Silver 3,646 checks, zero
+unproved, project peak engine RSS 2,162 MiB under the 6 GiB per-tool
+address-space cap.
 
 ## Chunked reads: measured facts and layering (v0.13.0)
 

@@ -19,7 +19,7 @@ package Attribute_Cases is
    procedure Test_String_Refused (T : in out Case_T);
    procedure Test_Array_Refused (T : in out Case_T);
    procedure Test_Big_Endian_Refused (T : in out Case_T);
-   procedure Test_Shared_Skipped (T : in out Case_T);
+   procedure Test_Shared_Listed (T : in out Case_T);
    procedure Test_Bad_Version (T : in out Case_T);
    procedure Test_Missing_Nul (T : in out Case_T);
    procedure Test_Over_Cap_Name (T : in out Case_T);

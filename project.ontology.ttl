@@ -134,8 +134,8 @@ pref:M_V150 a pref:Milestone ;
     pref:status "complete" .
 
 pref:M_V160 a pref:Milestone ;
-    rdfs:label "v0.16.0 read parity remainder: compact datasets, committed datatype/dataspace references" ;
-    pref:status "not-started" .
+    rdfs:label "v0.16.0 read parity remainder: compact datasets, committed datatype/dataspace references, dense shared attributes, caller-buffer header caps" ;
+    pref:status "complete" .
 
 pref:M_V170 a pref:Milestone ;
     rdfs:label "v0.17.0 writer scale-up: partial edges, multi-leaf chunk B-tree, streaming chunk values" ;

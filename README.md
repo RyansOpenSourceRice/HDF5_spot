@@ -12,10 +12,11 @@ is SPARK Silver plus tests — not the end state.
 > **Early-build notice.** This repository is under active construction.
 > It reads a subset (superblock versions 0/2/3, version-1 and
 > version-2 object headers with checksums, contiguous little-endian
-> integer/float datasets, chunked datasets indexed by a v1 B-tree
-> (any depth), Single Chunk, Implicit, Fixed Array (paged or
-> unpaged), Extensible Array, or v2 B-tree, with partial-edge and
-> sparse/fill chunks, scalar
+> integer/float datasets, compact datasets, chunked datasets
+> indexed by a v1 B-tree (any depth), Single Chunk, Implicit, Fixed
+> Array (paged or unpaged), Extensible Array, or v2 B-tree, with
+> partial-edge and sparse/fill chunks, committed datatype/dataspace
+> references (including dense attributes), scalar
 > little-endian integer/float attributes, old-style groups,
 > new-style compact links, and dense (fractal-heap + v2 B-tree)
 > groups/attributes) through a streaming API, writes nested
@@ -28,14 +29,15 @@ is SPARK Silver plus tests — not the end state.
 > fill values, unfiltered chunks above 1 MiB) with the same
 > shuffle/deflate filters via the C zlib shim (1 MiB logical
 > chunk, `compressBound` stored headroom).
-> Dense writes, filtered fractal heaps, other filters, compact
-> datasets, shared messages, array/string attributes, empty groups,
-> and writer over-cap files are reported as `Unsupported`, never
-> misread. Dense group/attribute reads, old-style symbol-table groups
+> Dense writes, filtered fractal heaps, other filters, SOHM heap
+> references, array/string attributes, empty groups, and writer
+> over-cap files are reported as `Unsupported`, never misread. Dense group/attribute reads, old-style symbol-table groups
 > of any size, and chunked dataset reads are streamed without a count
 > cap; the C listing calls report the exact total even when the caller
 > buffer is short. `List_Group` remains a bounded 256-link convenience
-> array; the unbounded path is `Open_Links`/`Next_Link`.
+> array; the unbounded path is `Open_Links`/`Next_Link`. Header-image
+> memory is caller-chosen: `Read_Header` caps at the buffer you pass,
+> and `Max_Header_Image` = 69,632 is only the convenience default.
 > See `ROADMAP.md` for what works, what does not, and what is planned.
 
 ## Why this shape

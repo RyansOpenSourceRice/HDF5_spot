@@ -41,10 +41,13 @@ package Hdf5_Spot.Groups is
    --  continuation blocks (raw v1 blocks or checksummed OCHK blocks)
    --  into a single normalized image: a v1 prefix (version 1,
    --  message count, message-area size) then 8-byte aligned
-   --  messages, continuation messages consumed. Buf should hold
-   --  Symbol.Header_Chunk bytes; over-cap images and deeper chains
-   --  are Unsupported, short reads Io_Error, checksum mismatches
-   --  Bad_Checksum.
+   --  messages, continuation messages consumed. The image cap is the
+   --  caller's Buf'Length (Hdf5_Spot.Max_Header_Image is the
+   --  convenience default); over-cap images and deeper chains are
+   --  Unsupported, short reads Io_Error, checksum mismatches
+   --  Bad_Checksum. Shared datatype/dataspace/attribute messages are
+   --  resolved to inline bodies; Shared_Depth bounds committed-type
+   --  chains and cuts cycles.
    procedure Read_Header
      (H           : Stream_File.Handle;
       Header_Addr : File_Offset;
@@ -52,7 +55,8 @@ package Hdf5_Spot.Groups is
       S_Len       : Natural;
       Buf         : out Byte_Buffer;
       Last        : out Natural;
-      Error       : out Error_Kind);
+      Error       : out Error_Kind;
+      Shared_Depth : Natural := 0);
 
    --  List one group whose object header sits at Header_Addr.
    --  At most Max_Links entries; larger groups are Unsupported.

@@ -449,5 +449,46 @@ PYSYM
   fi
 fi
 
+# ---- 10. compact datasets and committed datatypes (v0.16.0) -------
+if python3 -c "import h5py" >/dev/null 2>&1; then
+  V16="$TMP/v16"
+  if python3 "$ROOT/tests/make_v16_fixtures.py" "$V16" >/dev/null; then
+    ok "v0.16 fixture encodings"
+  else
+    no "v0.16 fixture encodings"
+  fi
+  for f in compact_v1 compact_v2 compact_max; do
+    python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['c'][...].tobytes())" \
+      "$V16/$f.h5" > "$V16/$f.h5py"
+    "$BIN/read_dataset" "$V16/$f.h5" /c > "$V16/$f.ours" 2>/dev/null &&
+      cmp -s "$V16/$f.ours" "$V16/$f.h5py" &&
+      ok "our/h5py agree $f" || no "our/h5py agree $f"
+  done
+  for f in committed_v1 committed_v2; do
+    python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['x'][...].tobytes())" \
+      "$V16/$f.h5" > "$V16/$f.h5py"
+    "$BIN/read_dataset" "$V16/$f.h5" /x > "$V16/$f.ours" 2>/dev/null &&
+      cmp -s "$V16/$f.ours" "$V16/$f.h5py" &&
+      ok "our/h5py agree $f" || no "our/h5py agree $f"
+    if "$BIN/e2e_c_attr" "$V16/$f.h5" /x sh 7 >/dev/null; then
+      ok "C API committed attribute $f"
+    else
+      no "C API committed attribute $f"
+    fi
+  done
+  for f in committed_dense_v1 committed_dense_v2; do
+    for a in a00 a05 a11; do
+      case "$a" in a00) n=0 ;; a05) n=5 ;; a11) n=11 ;; esac
+      if "$BIN/e2e_c_attr" "$V16/$f.h5" /x "$a" "$n" >/dev/null; then
+        ok "C API dense committed attribute $a $f"
+      else
+        no "C API dense committed attribute $a $f"
+      fi
+    done
+  done
+else
+  echo "skip: python3+h5py absent, compact/committed compat skipped"
+fi
+
 echo "compat: $pass passed, $fail failed"
 exit "$fail"

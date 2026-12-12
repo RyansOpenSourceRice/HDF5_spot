@@ -4,11 +4,14 @@
 --  Attribute reads: message 0x000C in version-1 object headers.
 --  Versions 1 (fields padded to 8 bytes), 2 and 3 (unpadded; v3 adds
 --  a charset byte) with scalar little-endian integer/float values.
---  Anything else (shared datatype/dataspace, strings, enums,
---  compounds, array dataspaces, big-endian data) is Unsupported,
---  never a misread. Attribute data lives inline in the message, so
---  the value is located (not copied) and the caller copies from its
---  own header chunk. Layouts per the HDF5 File Format Specification
+--  Shared datatype/dataspace fields are decoded structurally
+--  (Shared_Fields) and rewritten into an inline version-3 body
+--  (Rewrite_Inline) by the header normalizer before Attr_Value_At
+--  runs; an unresolved reference is still Unsupported, never a
+--  misread. Strings, enums, compounds, array dataspaces, and
+--  big-endian data remain Unsupported. Attribute data lives inline in
+--  the message, so the value is located (not copied) and the caller
+--  copies from its own header chunk. Layouts per the HDF5 File Format Specification
 --  (see DESIGN.md References).
 
 pragma SPARK_Mode (On);
@@ -66,6 +69,51 @@ package Hdf5_Spot.Attributes is
        and then Body_Pos + 7 <= Buf'Last
        and then Body_Size <= Max_Attr_Msg
        and then Body_Pos + Body_Size <= Buf'Last + 1
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Structural field layout plus the shared-reference flags for one
+   --  attribute message body. Does not validate the datatype or
+   --  dataspace encodings; the header normalizer uses it to replace
+   --  shared fields with the committed target's inline description.
+   procedure Shared_Fields
+     (Buf          : Byte_Buffer;
+      Body_Pos     : Buffer_Index;
+      Body_Size    : Natural;
+      Type_Off     : out Natural;
+      Type_Size    : out Natural;
+      Space_Off    : out Natural;
+      Space_Size   : out Natural;
+      Type_Shared  : out Boolean;
+      Space_Shared : out Boolean;
+      Error        : out Error_Kind)
+   with
+     Pre => Body_Pos >= Buf'First
+       and then Body_Pos + 7 <= Buf'Last
+       and then Body_Size <= Max_Attr_Msg
+       and then Body_Pos + Body_Size <= Buf'Last + 1
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Rebuild one attribute message body with inline datatype and
+   --  dataspace descriptions, preserving the name and the data bytes.
+   --  The result is a version-3 body (unpadded, 9-byte header). Used
+   --  after shared fields have been resolved to the target's body.
+   procedure Rewrite_Inline
+     (Buf        : Byte_Buffer;
+      Body_Pos   : Buffer_Index;
+      Body_Size  : Natural;
+      Type_Body  : Byte_Buffer;
+      Space_Body : Byte_Buffer;
+      Out_Buf    : out Byte_Buffer;
+      Out_Len    : out Natural;
+      Error      : out Error_Kind)
+   with
+     Pre => Body_Pos >= Buf'First
+       and then Body_Pos + 7 <= Buf'Last
+       and then Body_Size <= Max_Attr_Msg
+       and then Body_Pos + Body_Size <= Buf'Last + 1
+       and then Type_Body'Length in 1 .. Max_Dtype_Size
+       and then Space_Body'Length in 1 .. Max_Dspace_Size
+       and then Out_Buf'Length >= 512
        and then Buf'Last <= Buffer_Index'Last - 16_384;
 
    --  Walk one version-1 object header chunk (16-byte prefix plus

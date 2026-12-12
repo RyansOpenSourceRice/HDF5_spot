@@ -1,4 +1,4 @@
-# SPECIFICATION — hdf5_spot v0.15.0
+# SPECIFICATION — hdf5_spot v0.16.0
 
 Authoritative behavioral contract. `DESIGN.md` explains why; this file says what.
 `ROADMAP.md` records what is planned. Change the behavior → update this file
@@ -7,8 +7,9 @@ and `CHANGELOG.md` in the same change.
 ## 1. Scope
 
 Reads of version-1 and version-2 object headers, old-style
-(symbol-table) and new-style compact groups, and contiguous or chunked
-modern-format datasets, plus multi-dataset nested-group writes with
+(symbol-table) and new-style compact groups, compact, contiguous, or
+chunked modern-format datasets, and committed datatype/dataspace
+references, plus multi-dataset nested-group writes with
 creation-time scalar attributes and single-leaf chunked datasets,
 unfiltered or shuffle/deflate filtered. Root package `Hdf5_Spot`,
 crate/GPR `hdf5_spot`.
@@ -26,19 +27,27 @@ crate/GPR `hdf5_spot`.
   (all current sizes, then all maxima). Version 2 scalars (rank 0)
   and permutation indices are Unsupported.
 - Datatype: fixed-point/integer and floating-point, little-endian,
-  1/2/4/8 bytes.
-- Data layout: contiguous (message versions 3/4/5) and chunked v3
+  1/2/4/8 bytes. A datatype or dataspace message whose header flag
+  bit 1 is set carries a shared-message record: version 1/2/3,
+  committed targets are read from the target object header (depth
+  capped at `Shared.Max_Depth` = 4, cycles refused), and the target's
+  inline body replaces the reference in the normalized image. SOHM
+  (version 3 type 1) and "here" (type 3) records are Unsupported.
+- Data layout: contiguous (message versions 3/4/5), compact (message
+  versions 3/4/5 class 0, inline byte count plus data), and chunked v3
   (single leaf B-tree v1 node) or v4/v5 (Single Chunk and unpaged
   Fixed Array indexes), with chunk dims dividing the dataset dims
-  exactly and at most 64 chunks. The writer emits the v3 subset,
+  exactly and at most 64 chunks. A compact layout's byte count must
+  equal the dataspace's logical size; the bytes live in the header
+  image the caller parsed. The writer emits the v3 subset,
   unfiltered or with shuffle, deflate, or shuffle+deflate chunks
   (v0.10.0); chunked filters are shuffle (ID 2) and deflate (ID 1)
   in shuffle-then-deflate order (either alone or combined, mask zero,
   logical chunk at most 1 MiB, stored chunk at most
   `Max_Stored_Chunk`, decompressed via the C zlib shim).
-  Partial-edge, over-cap, compact, virtual, implicit-index,
-  extensible-array, v2 B-tree, paged Fixed Array, and other-filtered
-  datasets are Unsupported.
+  Partial-edge, over-cap, virtual, implicit-index, extensible-array,
+  v2 B-tree, paged Fixed Array, and other-filtered datasets are
+  Unsupported.
 - Old-style groups: symbol-table message (0x0011), version-1 group
   B-trees, SNOD nodes, local heaps, link-name extraction. Listing and
   path lookup stream through a depth-bounded cursor with no link-count
@@ -50,13 +59,15 @@ crate/GPR `hdf5_spot`.
 - Attributes: message 0x000C versions 1 (padded), 2, 3 (unpadded,
   9-byte header with one charset byte), scalar little-endian
   integer/float values with version-1 or version-2 scalar dataspaces.
-  Attribute Info (0x0015) with a defined fractal-heap address is
-  Unsupported (dense storage), never silently empty.
+  Attribute Info (0x0015) with a defined fractal-heap address streams
+  dense attributes; compact attributes are inline.
   String, enum, compound, and variable-length datatypes, array
-  dataspaces, and big-endian data are Unsupported; shared
-  datatype/dataspace references are not resolved (listing skips such
-  messages, reads report Not_Found). Attribute data lives inline in
-  the message and is copied out, never addressed.
+  dataspaces, and big-endian data are Unsupported. Shared
+  datatype/dataspace fields (flags bit 0/1) are resolved from the
+  committed target header into an inline version-3 body before the
+  value parser runs; SOHM (heap) references remain Unsupported.
+  Attribute data lives inline in the message and is copied out, never
+  addressed.
 - Path resolution (`/a/b`, `a/b`; `""` and `"/"` mean root) with
   Not_Found for missing components, for any object (groups,
   datasets) that carries attributes.
@@ -87,13 +98,13 @@ crate/GPR `hdf5_spot`.
   1..255 bytes, values at most 64 bytes, one message at most 1 KiB,
   one object header at most 4 KiB. Creation-time only: there is no
   append/rewrite path and no continuation emission yet.
-- Out of scope in v0.14.0: filter pipeline versions other than 1/2,
+- Out of scope in v0.16.0: filter pipeline versions other than 1/2,
   user-defined filters, attributes on existing files (append or
   rewrite), dense/fractal-heap writes, filtered fractal heaps,
   non-scalar attributes (arrays),
   string/enum/compound/variable-length attribute data,
-  shared header messages, compact datasets, virtual datasets,
-  big-endian data, compact/virtual and other-filtered datasets,
+  SOHM heap references, virtual datasets, big-endian data,
+  virtual and other-filtered datasets,
   empty groups, writer group-link and metadata caps (8 groups,
   8 datasets, 8 links/group, 64 KiB metadata), symbolic links
   (whole-group Unsupported on encounter), old-style group descent
@@ -102,7 +113,8 @@ crate/GPR `hdf5_spot`.
   attributes, names above
   Max_Name_Len/Max_Attr_Name bytes, attribute messages above 1024
   bytes, non-attribute messages above 1024 bytes for dataset/group
-  location, headers above 4 KiB (all Unsupported, never a misread).
+  location, and header images above the caller's buffer (all
+  Unsupported, never a misread).
 
 ## 2. Types
 
@@ -119,7 +131,8 @@ crate/GPR `hdf5_spot`.
 - Caps: `Max_Links` = 256 (bounded `List_Group` array only),
   `Max_Name_Len` = 256, `Max_Node_Bytes` = 65536 (per B-tree or SNOD
   node), `Max_Tree_Nodes` = 64, `Max_Tree_Depth` = 64,
-  `Header_Chunk` = 4096, `Max_Components` = 8
+  `Max_Header_Image` = 69632 (convenience default; the low-level
+  reader caps at the caller's `Buf'Length`), `Max_Components` = 8
   path components of `Max_Comp_Len` = 255 bytes, `Max_Attrs` = 64
   attributes per object, `Max_Attr_Name` = 256, `Max_Attr_Data` = 64
   value bytes, `Max_Attr_Msg` = 1024 message bytes,
@@ -289,6 +302,25 @@ crate/GPR `hdf5_spot`.
     fractal heaps, names or depths beyond the documented caps, and a
     B-tree depth above 64 are `Unsupported`, never truncated
     silently. Missing path components are `Not_Found`.
+12b. Compact datasets and shared messages. A layout v3/4/5 class 0
+    message stores a U16 byte count then the bytes inline; `Locate`
+    records `Is_Compact` and `Compact_Offset` (0-based from the image
+    start), and the byte count must equal the dataspace's logical
+    size. `Dataset_Stream.Read` takes the image the caller parsed and
+    emits those bytes in one bounded `Put` (the format caps the
+    message at 65,535 bytes), so there is no header re-read and no
+    extra buffer. A message whose header flag bit 1 is set carries a
+    shared record: version 1 (heap address plus header address),
+    version 2/3 committed (header address), or version 3 SOHM (8-byte
+    heap ID). Committed datatypes and dataspaces are fetched from the
+    target header and the inline body replaces the reference before
+    any parser sees it; depth is capped at `Shared.Max_Depth` = 4 and
+    cycles are refused. Attribute-internal shared fields are rewritten
+    to a version-3 body (`Rewrite_Inline`). SOHM and "here" records
+    are `Unsupported`. The image cap is the caller's buffer; the
+    convenience default is `Max_Header_Image` = 69,632, derived from
+    the 65,776-byte format maximum plus the fake prefix and alignment.
+
 13. Attribute listing walks the assembled header image and collects
     the names of structurally valid 0x000C messages (versions 1..3;
     version 3 has a 9-byte header with one charset byte); messages
@@ -357,7 +389,7 @@ crate/GPR `hdf5_spot`.
    only: appending to an existing file, dense/fractal-heap storage,
    continuation-block emission, and array/string/enum/compound
    values are `Unsupported` (readers still follow other writers'
-   continuations and refuse dense storage honestly).
+   continuations and stream dense storage).
 15c. Chunked writes (`Writer.Chunk_Btree_Size`,
    `Encode_Chunk_Btree`, `Dataset_In.Chunk_Rank`/`Chunk_Dims`,
    `Groups.Create_Multi_File`, `struct hdf5_dataset_spec.chunk_rank`)
@@ -480,6 +512,18 @@ crate/GPR `hdf5_spot`.
     `Max_Tree_Depth` is 64. The C ABI is unchanged; `hdf5_list_names`
     reports the exact symbol-group total and keeps `HDF5_NO_SPACE`.
 
+23. Public API changes in v0.16.0: added `Hdf5_Spot.Shared`
+    (`Shared_Info`, `Parse`), `Attributes.Shared_Fields` and
+    `Rewrite_Inline`, `Dataset_View.Is_Compact`/`Compact_Offset`,
+    `Groups.Read_Header`'s `Shared_Depth` default parameter, and
+    `Dataset_Stream.Read`'s `Header_Image` parameter (contiguous and
+    chunked datasets ignore it). Header-image caps are now the
+    caller's `Buf'Length`; `Max_Header_Image` (69,632) is the
+    convenience default and `Symbol.Header_Chunk` is an alias of it.
+    `Object_Header.Checksum_OK` no longer has a fixed 65,536-byte
+    length bound. The C ABI is unchanged; `hdf5_read_attr` inherits
+    shared-attribute resolution.
+
 18. Silver (absence of run-time errors) is the starting point, proven
     with `gnatprove --mode=silver --level=2 --checks-as-errors=on`.
     Proof is bounded (`--steps=20000`, `--ce-steps=1000`,
@@ -499,14 +543,16 @@ crate/GPR `hdf5_spot`.
 
 `alr build`, `scripts/prove.sh` (flow + Silver under a hard memory
 cap, logs in `proof/logs/`), AUnit suites via `alr test` (Superblock + Streaming +
-Symbol + Attributes + Writer + Chunked + Modern + Dense + Chunk_Index: 91 routines on synthetic structures
+Symbol + Attributes + Writer + Chunked + Modern + Dense + Chunk_Index + Shared + Compact: 103 routines on synthetic structures
 plus temp-file round trips), `gnatprove --mode=silver --level=2`
-with zero unproved checks, and the E2E oracle
+(flow 582 checks, Silver 3,646 checks, zero unproved), and the E2E
+oracle
 (`tests/e2e_oracle.sh`): dataset fixtures generated with `h5import`,
 attribute fixtures with `h5py` (`libver='earliest'` v1 headers and
 `libver='latest'` v2 headers, compact/OCHK groups, track-order and
 track-times headers, dataspace/filter v2, single-chunk and fixed-array
-indexes, compact and dense attributes, dense groups up to 30,000
+indexes, compact v1/v2 and 65,523-byte datasets, committed datatype
+and dataspace references, compact and dense attributes, dense groups up to 30,000
 links (nested indirect heaps and depth-3 name indexes), 1,001 dense
 attributes, a 100 KB huge attribute, soft links, and corrupted
 checksums), chunk-index fixtures for default multi-level v1 B-trees,

@@ -5,6 +5,74 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-12
+
+### Added
+
+- Compact datasets (data layout message versions 3/4/5, class 0).
+  `Dataset.Locate` records `Dataset_View.Is_Compact` and
+  `Compact_Offset`, and validates that the inline byte count equals
+  the dataspace's logical size. `Dataset_Stream.Read` emits the
+  inline bytes in one bounded `Put`; the oracle exercises 65,523
+  bytes (libhdf5 creates up to 65,531 but cannot reopen above
+  65,523).
+- `Hdf5_Spot.Shared`, a pure SPARK-On shared-message decoder for
+  versions 1/2/3 and types 0..3 (unshared, SOHM, committed, here).
+  Committed records carry an object-header address; SOHM records
+  carry an 8-byte heap ID.
+- Committed datatype/dataspace resolution in `Groups.Read_Header`:
+  a message whose header flag bit 1 is set is replaced by the target
+  header's inline body before `Dataset`/`Attributes`/`Links` see it.
+  Chains are capped at `Shared.Max_Depth` = 4 and cycles are refused.
+- Attribute-internal shared datatype/dataspace fields (attribute
+  flags bit 0/1), including records read from dense fractal-heap
+  attribute storage. `Attributes.Shared_Fields` reports the fields and
+  `Attributes.Rewrite_Inline` rebuilds a version-3 inline body.
+- `tests/make_v16_fixtures.py` generates and asserts the measured
+  compact/shared encodings, used by the E2E and compat oracles.
+- AUnit suites `Shared_Cases` and `Compact_Cases`, and E2E/compat
+  cases for compact v1/v2/max, committed datasets and attributes,
+  dense committed attributes, C `hdf5_read_attr`, and corrupt
+  shared/compact negatives.
+
+### Changed
+
+- Header-image caps are now the caller's `Buf'Length`, not a compiled
+  constant. `Groups.Read_Header` reads the prefix, computes the
+  declared size, and refuses only what does not fit; `Stage` is sized
+  per declared chunk. `Max_Header_Image` = 69,632 is the convenience
+  default and `Symbol.Header_Chunk` is an alias of it.
+- `Dataset_Stream.Read` gains a `Header_Image : Byte_Buffer`
+  parameter (ignored for contiguous/chunked datasets). Callers pass
+  the same image they parsed the view from, so a compact read needs
+  no header re-read and no extra buffer.
+- `Groups.Read_Header` gains a defaulted `Shared_Depth` parameter.
+  `Object_Header.Checksum_OK` drops the fixed 65,536-byte length
+  bound, and `Attributes.Max_Header_Block` is replaced by the actual
+  image length.
+- `Dataset.Locate`'s 1 KiB per-message guard now excepts a compact
+  layout, whose inline body is bounded by the format.
+- `hdf5_read_attr` and attribute listings inherit shared-attribute
+  resolution through the same header normalizer.
+
+### Verification
+
+- AUnit 103/103; E2E oracle 142/142; differential compat 95/95.
+- Proof: flow 582 checks, Silver 3,646 checks, zero unproved,
+  project-scoped peak engine RSS 2,162 MiB under the 6 GiB per-tool
+  cap.
+
+### Out of scope
+
+- SOHM heap references (shared version 3, type 1) and "here" records
+  remain `Unsupported`, never silently skipped.
+- Committed dataspaces have no libhdf5 2.0 producer (`H5Scommit` is
+  absent); the decoder and resolver are covered by synthetic AUnit
+  cases.
+- Writer scale-up (partial-edge chunks, multi-leaf chunk B-trees,
+  streamed chunk values) moves to v0.17.0; the writer still emits
+  contiguous and single-leaf chunked datasets only.
+
 ## [0.15.0] - 2026-12-11
 
 ### Added

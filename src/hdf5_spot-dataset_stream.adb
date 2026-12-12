@@ -12,11 +12,12 @@ package body Hdf5_Spot.Dataset_Stream is
      (if A < B then A else B);
 
    procedure Read
-     (H     : Stream_File.Handle;
-      View  : Dataset.Dataset_View;
-      S_Off : Natural;
-      S_Len : Natural;
-      Error : out Error_Kind)
+     (H            : Stream_File.Handle;
+      View         : Dataset.Dataset_View;
+      Header_Image : Byte_Buffer;
+      S_Off        : Natural;
+      S_Len        : Natural;
+      Error        : out Error_Kind)
    is
       Elem : constant Natural := View.Datatype.Elem_Size;
       Rank : constant Natural := View.Rank;
@@ -28,6 +29,27 @@ package body Hdf5_Spot.Dataset_Stream is
       if Rank not in 1 .. Dataset.Max_Dims
         or else Elem not in 1 | 2 | 4 | 8
       then
+         return;
+      end if;
+
+      ---------------------------------------------------------------
+      --  Compact storage: the bytes are inline in the header image.
+      ---------------------------------------------------------------
+      if View.Is_Compact then
+         if View.Compact_Offset > Header_Image'Length
+           or else View.Data_Size > Unsigned_64 (Header_Image'Length)
+             - Unsigned_64 (View.Compact_Offset)
+         then
+            Error := Bad_Layout;
+            return;
+         end if;
+         if View.Data_Size > 0 then
+            Put (Header_Image
+                   (Header_Image'First + View.Compact_Offset
+                    .. Header_Image'First + View.Compact_Offset
+                       + Natural (View.Data_Size) - 1));
+         end if;
+         Error := None;
          return;
       end if;
 

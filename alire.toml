@@ -1,6 +1,6 @@
 name = "hdf5_spot"
 description = "Pure-Ada HDF5 reader (SPARK Silver) with a C API."
-version = "0.15.0"
+version = "0.16.0"
 tags = ["hdf5", "spark", "scientific-data"]
 licenses = "Apache-2.0"
 website = "https://github.com/RyansOpenSourceRice/HDF5_spot"

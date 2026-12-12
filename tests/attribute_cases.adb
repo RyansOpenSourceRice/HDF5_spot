@@ -273,7 +273,7 @@ package body Attribute_Cases is
       Assert (Error = Unsupported, "big-endian refused");
    end Test_Big_Endian_Refused;
 
-   procedure Test_Shared_Skipped (T : in out Case_T) is
+   procedure Test_Shared_Listed (T : in out Case_T) is
       pragma Unreferenced (T);
       Hdr   : Byte_Buffer (1 .. 4096);
       Names : Attr_Name_Array;
@@ -288,12 +288,12 @@ package body Attribute_Cases is
    begin
       Emit (Hdr, 2, 1, False, "q", 0, 0, 8, 0, 0, Data);
       List_Names (Hdr, Hdr'First, 8, 8, Names, Count, Error);
-      Assert (Error = None, "shared skipped cleanly");
-      Assert (Count = 0, "shared attr not listed");
+      Assert (Error = None, "shared name lists cleanly");
+      Assert (Count = 1, "shared attr listed");
       Find_Value
         (Hdr, Hdr'First, 8, 8, Want, Class, Size, Pos, Len, Error);
-      Assert (Error = Not_Found, "shared lookup misses");
-   end Test_Shared_Skipped;
+      Assert (Error = Unsupported, "unresolved shared value refused");
+   end Test_Shared_Listed;
 
    procedure Test_Bad_Version (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -407,8 +407,8 @@ package body Attribute_Cases is
       Runner.Create (Arr_Case, "array refused", Test_Array_Refused'Access);
       Runner.Create (BE_Case, "big-endian refused",
         Test_Big_Endian_Refused'Access);
-      Runner.Create (Shared_Case, "shared skipped",
-        Test_Shared_Skipped'Access);
+      Runner.Create (Shared_Case, "shared listed",
+        Test_Shared_Listed'Access);
       Runner.Create (Ver_Case, "bad version", Test_Bad_Version'Access);
       Runner.Create (Nul_Case, "missing nul", Test_Missing_Nul'Access);
       Runner.Create (Cap_Case, "over-cap name", Test_Over_Cap_Name'Access);
