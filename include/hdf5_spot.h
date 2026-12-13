@@ -84,9 +84,10 @@ int hdf5_read_attr(int handle, const char *obj_path, const char *name,
  * paths (no leading slash, e.g. "grp/sub"; parents auto-create like
  * h5py); datasets holds ndatasets specs in any order (children sort
  * by name bytes). dtype_class is 0 (signed int), 1 (float),
- * 2 (unsigned int); each len must equal its exact product and be at
- * most 1 MiB (HDF5_NO_SPACE above). Empty groups, over-cap links, and
- * metadata above 64 KiB report HDF5_UNSUPPORTED. Existing files are
+ * 2 (unsigned int); each len must equal its exact product, and values
+ * stream from the caller pointer in bounded segments. Empty groups,
+ * over-cap links, and metadata above 1 MiB report
+ * HDF5_UNSUPPORTED. Existing files are
  * truncated; partial files may remain on HDF5_IO_ERROR.
  *
  * Zero-initialise the struct (e.g. memset) before filling it: fields
@@ -103,9 +104,10 @@ struct hdf5_dataset_spec {
   unsigned long long len;
   /* Chunking property (H5Pset_chunk equivalent). chunk_rank = 0 keeps
    * the dataset contiguous; otherwise chunk_rank must equal rank and
-   * chunk_dims holds one chunk size per dimension, each dividing its
-   * dimension exactly. At most 64 chunks per dataset and at most 1 MiB
-   * per chunk; partial-edge chunks are not written yet. */
+   * chunk_dims holds one chunk size per dimension, each at most its
+   * dimension; edge chunks are partial and padded with zeros. At most
+   * 5,000 chunks per file (shared by all chunked datasets) and at most
+   * 1 MiB per chunk. */
   int chunk_rank;
   unsigned long long chunk_dims[8];
   /* Filter pipeline (H5Pset_shuffle/H5Pset_deflate equivalent, v0.10.0).
@@ -155,8 +157,9 @@ int hdf5_write_multi_file_attrs(const char *file,
  * streamed from data. dims holds rank current sizes; dtype_class is
  * 0 (signed int), 1 (float), 2 (unsigned int); dtype_size the element
  * size (int 1/2/4/8, float 4/8). len must equal the exact product;
- * values above 1 MiB report HDF5_NO_SPACE. Existing files are
- * truncated; partial files may remain on HDF5_IO_ERROR. */
+ * the value streams from data in bounded segments, with no per-value
+ * cap. Existing files are truncated; partial files may remain on
+ * HDF5_IO_ERROR. */
 int hdf5_write_dataset_file(const char *path, const char *name,
                            int rank, const unsigned long long *dims,
                            int dtype_class, int dtype_size,

@@ -636,9 +636,7 @@ package body Hdf5_Spot.C_API is
       Data        : System.Address;
       Len         : unsigned_long_long) return int
    is
-      use System.Storage_Elements;
       Dims_Ada : Hdf5_Spot.Dataset.Dim_Array := [others => 0];
-      Tmp      : Byte_Buffer (1 .. Buffer_Index (Max_Read_Chunk));
       Total    : Unsigned_64 := 1;
       Need     : Unsigned_64;
       D_Class  : Unsigned_8;
@@ -683,10 +681,6 @@ package body Hdf5_Spot.C_API is
          Note (Unsupported);
          return HDF5_UNSUPPORTED;
       end if;
-      if Len > unsigned_long_long (Max_Read_Chunk) then
-         Note (No_Space);
-         return HDF5_NO_SPACE;
-      end if;
       begin
          for D in 1 .. Natural (Rank) loop
             Dims_Ada (D) :=
@@ -711,15 +705,9 @@ package body Hdf5_Spot.C_API is
             Note (Bad_Layout);
             return HDF5_BAD_LAYOUT;
          end if;
-         for I in 1 .. Natural (Len) loop
-            Tmp (Buffer_Index (I)) :=
-              U8_Overlay.To_Pointer
-                (Data + Storage_Offset (I - 1)).all;
-         end loop;
-         Hdf5_Spot.Groups.Create_Dataset_File
+         Hdf5_Spot.Groups.Create_Dataset_File_From
            (Value (Path), Value (Name), Natural (Rank), Dims_Ada,
-            D_Class, D_Flags, D_Size,
-            Tmp (Tmp'First .. Buffer_Index (Natural (Len))), E);
+            D_Class, D_Flags, D_Size, Data, Unsigned_64 (Len), E);
       exception
          when others =>
             E := Io_Error;

@@ -2524,8 +2524,9 @@ package body Hdf5_Spot.Groups is
       Chunk_Bytes : Natural;
       Filter      : Hdf5_Spot.Writer.Filter_Kind;
       Level       : Natural;
-      Addrs       : Hdf5_Spot.Writer.Chunk_Offset_Array;
       Stored      : out Hdf5_Spot.Writer.Chunk_Size_Array;
+      Addrs       : Hdf5_Spot.Writer.Chunk_Offset_Array;
+      First       : Natural;
       To_File     : Boolean;
       Tmp         : in out Byte_Buffer;
       Filt        : in out Byte_Buffer;
@@ -2543,11 +2544,12 @@ package body Hdf5_Spot.Groups is
       E2      : Error_Kind;
       St      : Natural;
    begin
-      Stored := [others => 0];
       Error := Bad_Layout;
       if Rank not in 1 .. Dataset.Max_Dims
         or else Elem_Size not in 1 | 2 | 4 | 8
         or else Chunk_Count not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
+        or else First not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
+        or else First + Chunk_Count - 1 > Hdf5_Spot.Writer.Max_Write_Chunks
         or else Chunk_Bytes not in 1 .. Max_Read_Chunk
         or else Chunk_Bytes > Tmp'Length
       then
@@ -2577,29 +2579,53 @@ package body Hdf5_Spot.Groups is
       end loop;
 
       for C in 0 .. Chunk_Count - 1 loop
+         --  Start from the fill value so an edge chunk's out-of-range
+         --  region is zero; only valid elements are gathered.
+         for B in 1 .. Chunk_Bytes loop
+            Tmp (Buffer_Index (B)) := 0;
+         end loop;
          Pos := [others => 0];
          for R in 0 .. Rows - 1 loop
-            Off := Origin (Rank);
-            for D in 1 .. Rank - 1 loop
-               Off := Off + (Origin (D) + Pos (D)) * Stride (D);
-            end loop;
-            if Off > Unsigned_64'Last / Unsigned_64 (Elem_Size) then
-               Error := Bad_Offset;
-               return;
-            end if;
-            Base := Off * Unsigned_64 (Elem_Size);
-            if Base > Unsigned_64'Last
-              - Unsigned_64 (Natural (R) * Row_Len)
-              - Unsigned_64 (Row_Len)
-            then
-               Error := Bad_Offset;
-               return;
-            end if;
-            for B in 0 .. Row_Len - 1 loop
-               Tmp (Buffer_Index (Natural (R) * Row_Len + B + 1)) :=
-                 U8_Overlay.To_Pointer
-                   (Src + Storage_Offset (Base + Unsigned_64 (B))).all;
-            end loop;
+            declare
+               Valid : Boolean := Origin (Rank) < Dims (Rank);
+               Last_Valid : Natural;
+               Valid_Bytes : Natural;
+            begin
+               for D in 1 .. Rank - 1 loop
+                  if Origin (D) + Pos (D) >= Dims (D) then
+                     Valid := False;
+                  end if;
+               end loop;
+               if Valid then
+                  Last_Valid := Natural
+                    (Unsigned_64'Min
+                       (Chunk_Dims (Rank),
+                        Dims (Rank) - Origin (Rank)));
+                  Valid_Bytes := Last_Valid * Elem_Size;
+                  Off := Origin (Rank);
+                  for D in 1 .. Rank - 1 loop
+                     Off := Off + (Origin (D) + Pos (D)) * Stride (D);
+                  end loop;
+                  if Off > Unsigned_64'Last / Unsigned_64 (Elem_Size) then
+                     Error := Bad_Offset;
+                     return;
+                  end if;
+                  Base := Off * Unsigned_64 (Elem_Size);
+                  if Base > Unsigned_64'Last
+                    - Unsigned_64 (Natural (R) * Row_Len)
+                    - Unsigned_64 (Valid_Bytes)
+                  then
+                     Error := Bad_Offset;
+                     return;
+                  end if;
+                  for B in 0 .. Valid_Bytes - 1 loop
+                     Tmp (Buffer_Index (Natural (R) * Row_Len + B + 1)) :=
+                       U8_Overlay.To_Pointer
+                         (Src + Storage_Offset
+                            (Base + Unsigned_64 (B))).all;
+                  end loop;
+               end if;
+            end;
             --  Next row: last non-final dimension increments fastest.
             declare
                D : Natural := Rank - 1;
@@ -2638,12 +2664,12 @@ package body Hdf5_Spot.Groups is
             Error := Bad_Layout;
             return;
          end if;
-         Stored (C + 1) := St;
+         Stored (First + C) := St;
 
          if To_File then
             if Filter = Hdf5_Spot.Writer.Filter_None then
                Stream_File.Write_At
-                 (H, Addrs (C + 1),
+                 (H, Addrs (First + C),
                   Tmp (Tmp'First .. Tmp'First + Chunk_Bytes - 1), E2);
             else
                if Filt'First + Buffer_Index (St) - 1 > Filt'Last then
@@ -2651,7 +2677,7 @@ package body Hdf5_Spot.Groups is
                   return;
                end if;
                Stream_File.Write_At
-                 (H, Addrs (C + 1),
+                 (H, Addrs (First + C),
                   Filt (Filt'First .. Filt'First + St - 1), E2);
             end if;
             if E2 /= None then
@@ -2705,7 +2731,7 @@ package body Hdf5_Spot.Groups is
             DM : constant Unsigned_64 := Dims (D);
          begin
             if CD = 0 or else DM = 0 or else CD > DM
-              or else DM mod CD /= 0
+              or else DM > Unsigned_64'Last - CD + 1
             then
                return False;
             end if;
@@ -2714,7 +2740,7 @@ package body Hdf5_Spot.Groups is
             end if;
             CE := CE * CD;
             declare
-               G : constant Unsigned_64 := DM / CD;
+               G : constant Unsigned_64 := (DM + CD - 1) / CD;
             begin
                if G = 0
                  or else NC > Unsigned_64 (Hdf5_Spot.Writer.Max_Write_Chunks) / G
@@ -2765,9 +2791,11 @@ package body Hdf5_Spot.Groups is
       E       : Error_Kind;
       Tmp     : Byte_Buffer (1 .. Buffer_Index (Max_Read_Chunk));
       Filt    : Byte_Buffer (1 .. Buffer_Index (Max_Stored_Chunk));
-      Store   : Hdf5_Spot.Writer.Chunk_Store_Array :=
-        [others => [others => 0]];
-      Meas    : Hdf5_Spot.Writer.Chunk_Size_Array := [others => 0];
+      Stored  : Hdf5_Spot.Writer.Chunk_Size_Array := [others => 0];
+      Chunk_First : Hdf5_Spot.Writer.Chunk_First_Array := [others => 0];
+      No_Addr : constant Hdf5_Spot.Writer.Chunk_Offset_Array :=
+        [others => 0];
+      Next_Chunk : Natural := 1;
    begin
       Error := Bad_Layout;
       if File_Path'Length = 0 then
@@ -2817,10 +2845,6 @@ package body Hdf5_Spot.Groups is
             return;
          end if;
          if Datasets (I).Data_Len = 0 then
-            return;
-         end if;
-         if Datasets (I).Data_Len > Unsigned_64 (Max_Read_Chunk) then
-            Error := No_Space;
             return;
          end if;
          if Datasets (I).Data_Addr = System.Null_Address then
@@ -2898,17 +2922,14 @@ package body Hdf5_Spot.Groups is
          end loop;
       end loop;
 
-      --  Measure filtered chunks before planning: B-tree keys carry
-      --  stored sizes, so the layout needs them in advance. Values
-      --  are gathered from the caller buffer twice (measure, write);
-      --  compression is deterministic for the same level.
+      --  Assign each chunked dataset a slice of the global chunk pool,
+      --  then measure filtered chunks: B-tree keys carry stored sizes,
+      --  so the layout needs them in advance. Values are gathered from
+      --  the caller buffer twice (measure, write); compression is
+      --  deterministic for the same level.
       for D in 1 .. Max_Write_Datasets loop
          exit when D > N_Datasets;
-         if Datasets (D).Chunk_Filter /= Filter_None then
-            if Datasets (D).Chunk_Rank = 0 then
-               Error := Bad_Layout;
-               return;
-            end if;
+         if Datasets (D).Chunk_Rank /= 0 then
             declare
                Cnt : Natural;
                CB  : Natural;
@@ -2921,24 +2942,32 @@ package body Hdf5_Spot.Groups is
                   Error := Bad_Layout;
                   return;
                end if;
-               Chunk_Value
-                 (H, Datasets (D).Data_Addr, Datasets (D).Rank,
-                  Datasets (D).Dims, Datasets (D).Chunk_Dims,
-                  Datasets (D).D_Size, Cnt, CB,
-                  Datasets (D).Chunk_Filter, Datasets (D).Chunk_Level,
-                  [others => 0], Meas, False, Tmp, Filt, E);
-               if E /= None then
-                  Error := E;
+               if Next_Chunk + Cnt - 1 > Hdf5_Spot.Writer.Max_Write_Chunks
+               then
+                  Error := Unsupported;
                   return;
                end if;
-               Store (D) := Meas;
+               Chunk_First (D) := Next_Chunk;
+               Next_Chunk := Next_Chunk + Cnt;
+               if Datasets (D).Chunk_Filter /= Filter_None then
+                  Chunk_Value
+                    (H, Datasets (D).Data_Addr, Datasets (D).Rank,
+                     Datasets (D).Dims, Datasets (D).Chunk_Dims,
+                     Datasets (D).D_Size, Cnt, CB,
+                     Datasets (D).Chunk_Filter, Datasets (D).Chunk_Level,
+                     Stored, No_Addr, Chunk_First (D), False, Tmp, Filt, E);
+                  if E /= None then
+                     Error := E;
+                     return;
+                  end if;
+               end if;
             end;
          end if;
       end loop;
 
       Plan_Multi_File
         (N_Groups, WGroups, N_Datasets, WDatasets,
-         N_Attrs, WAttrs, Store, Layout, E);
+         N_Attrs, WAttrs, Stored, Chunk_First, Layout, E);
       if E /= None then
          Error := E;
          return;
@@ -3096,19 +3125,22 @@ package body Hdf5_Spot.Groups is
       for D in 1 .. Layout.N_Datasets loop
          if Layout.Datasets (D).Is_Chunked then
             if File_Offset (Last)
-              /= Layout.Datasets (D).Chunk_Btree_Addr
+              /= Layout.Datasets (D).Chunk_Tree_Addr
             then
                Error := Bad_Layout;
                return;
             end if;
-            Encode_Chunk_Btree
+            Encode_Chunk_Tree
               (Img, Last,
                Layout.Datasets (D).Rank,
                Layout.Datasets (D).Dims,
                Layout.Datasets (D).Chunk_Dims,
                Layout.Datasets (D).Chunk_Count,
-               Layout.Datasets (D).Chunk_Stored,
-               Layout.Datasets (D).Chunk_Addr,
+               Layout.Chunk_Stored,
+               Layout.Chunk_Addr,
+               Layout.Datasets (D).Chunk_First,
+               Layout.Datasets (D).Chunk_Tree_Addr,
+               Layout.Datasets (D).Chunk_Tree_Nodes,
                Layout.Datasets (D).Elem_Size,
                E);
             if E /= None then
@@ -3186,7 +3218,8 @@ package body Hdf5_Spot.Groups is
                   Layout.Datasets (D).Chunk_Bytes,
                   Layout.Datasets (D).Chunk_Filter,
                   Layout.Datasets (D).Chunk_Level,
-                  Layout.Datasets (D).Chunk_Addr, Meas, True,
+                  Stored, Layout.Chunk_Addr,
+                  Layout.Datasets (D).Chunk_First, True,
                   Tmp, Filt, E);
                if E /= None then
                   Stream_File.Close (H);
@@ -3228,7 +3261,7 @@ package body Hdf5_Spot.Groups is
    end Create_Multi_File;
 
 
-   procedure Create_Dataset_File
+   procedure Create_Dataset_File_From
      (Path    : String;
       Name    : String;
       Rank    : Natural;
@@ -3236,12 +3269,15 @@ package body Hdf5_Spot.Groups is
       D_Class : Unsigned_8;
       D_Flags : Unsigned_8;
       D_Size  : Natural;
-      Data    : Byte_Buffer;
+      Data    : System.Address;
+      Len     : Unsigned_64;
       Error   : out Error_Kind)
    is
       use Hdf5_Spot.Writer;
+      use System.Storage_Elements;
       Layout : File_Layout;
       Img    : Byte_Buffer (1 .. Buffer_Index (4096));
+      Tmp    : Byte_Buffer (1 .. Buffer_Index (Max_Read_Chunk));
       Last   : Natural := 0;
       H      : Stream_File.Handle;
       E      : Error_Kind;
@@ -3261,7 +3297,7 @@ package body Hdf5_Spot.Groups is
 
       Plan_Dataset_File
         (Name'Length, Rank, Dims, D_Class, D_Flags, D_Size,
-         Unsigned_64 (Data'Length), Layout, E);
+         Len, Layout, E);
       if E /= None then
          Error := E;
          return;
@@ -3345,19 +3381,22 @@ package body Hdf5_Spot.Groups is
          Error := E;
          return;
       end if;
-      while Sent < Unsigned_64 (Data'Length) loop
+      while Sent < Len loop
          declare
             Want : constant Unsigned_64 :=
-              Unsigned_64'Min
-                (Unsigned_64 (Data'Length) - Sent,
+              Unsigned_64'Min (Len - Sent,
                  Unsigned_64 (Max_Read_Chunk));
-            First : constant Buffer_Index :=
-              Data'First + Natural (Sent);
             Got : constant Natural := Natural (Want);
          begin
+            for I in 1 .. Got loop
+               Tmp (Buffer_Index (I)) :=
+                 U8_Overlay.To_Pointer
+                   (Data + Storage_Offset (Sent)
+                    + Storage_Offset (I - 1)).all;
+            end loop;
             Stream_File.Write_At
               (H, Layout.Data_Addr + Sent,
-               Data (First .. First + Got - 1), E);
+               Tmp (Tmp'First .. Tmp'First + Got - 1), E);
             if E /= None then
                Stream_File.Close (H);
                Error := E;
@@ -3368,6 +3407,23 @@ package body Hdf5_Spot.Groups is
       end loop;
       Stream_File.Close (H);
       Error := None;
+   end Create_Dataset_File_From;
+
+   procedure Create_Dataset_File
+     (Path    : String;
+      Name    : String;
+      Rank    : Natural;
+      Dims    : Dataset.Dim_Array;
+      D_Class : Unsigned_8;
+      D_Flags : Unsigned_8;
+      D_Size  : Natural;
+      Data    : Byte_Buffer;
+      Error   : out Error_Kind)
+   is
+   begin
+      Create_Dataset_File_From
+        (Path, Name, Rank, Dims, D_Class, D_Flags, D_Size,
+         Data'Address, Unsigned_64 (Data'Length), Error);
    end Create_Dataset_File;
 
 end Hdf5_Spot.Groups;

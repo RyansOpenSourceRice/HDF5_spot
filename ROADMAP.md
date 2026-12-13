@@ -4,7 +4,7 @@ Silver is the starting point, not the end state. Tests ship from day one.
 Each entry below moves the contract in `SPECIFICATION.md` and records the
 delta in `CHANGELOG.md` in the same change.
 
-## Works today (v0.16.0)
+## Works today (v0.17.0)
 
 - Superblock parse: versions 0/2/3, sizes of offsets/lengths 2/4/8.
   Superblock v2 write with Jenkins checksum.
@@ -63,8 +63,8 @@ delta in `CHANGELOG.md` in the same change.
   `hdf5_last_error`, `hdf5_list_names`, `hdf5_list_attrs`,
   `hdf5_attr_size`, `hdf5_read_attr`, `hdf5_write_dataset_file`,
   `hdf5_write_multi_file` (+ `include/hdf5_spot.h`).
-- AUnit suites (103 routines) via `alr test`; E2E oracle
-  (`tests/e2e_oracle.sh`, 142 checks) green against `h5import` +
+- AUnit suites (105 routines) via `alr test`; E2E oracle
+  (`tests/e2e_oracle.sh`, 150 checks) green against `h5import` +
   `h5py` fixtures, our own written files, chunked/filtered fixtures,
   and `libver='latest'` fixtures (v2 headers, compact/OCHK groups,
   track-order/times, dataspace/filter v2, Single Chunk and Fixed
@@ -74,6 +74,10 @@ delta in `CHANGELOG.md` in the same change.
   paged Fixed Arrays, Extensible Arrays with secondary/paged blocks,
   v2 B-tree chunk indexes, partial edges, sparse fill values,
   >1 MiB unfiltered chunks, and corrupted FA/EA/BT2 headers).
+- Chunked writes scale up: partial-edge chunks store the full chunk
+  with a zeroed edge, v1 chunk B-trees pack multiple leaves and up to
+  depth 3 (5,000 total chunks, 1 MiB metadata), and contiguous values
+  above 1 MiB stream from the caller pointer.
 - Old-style (symbol-table) groups stream through an unbounded cursor:
   300- and 10,000-link fixtures list in lexicographic order, path
   lookup descends the B-tree by key, the C listing reports the exact
@@ -83,7 +87,7 @@ delta in `CHANGELOG.md` in the same change.
   datatypes resolve through the target header in both header
   versions, including scalar and dense attributes, with corrupt/
   SOHM/cycle negatives refused.
-- Differential compat oracle (`tests/compat.sh`, 95 checks, CI
+- Differential compat oracle (`tests/compat.sh`, 101 checks, CI
   `compat` job) green: Ada/C/h5py producers (including latest-format
   and dense storage) crossed with our/h5dump/h5py readers, plus the
   C streaming-count check.
@@ -92,22 +96,25 @@ delta in `CHANGELOG.md` in the same change.
 ## Does NOT work yet
 
 Dense (fractal-heap) **writes**, filtered fractal heaps, SOHM heap
-references, compact-link groups above 256 links, writer
-multi-leaf/partial-edge/streaming chunked writes, big-endian data,
-variable-length/compound/enum datatypes, attributes on existing
+references, compact-link groups above 256 links, more than 5,000
+total chunks, more than 8 datasets or links per group, group-count
+growth, true per-chunk streaming, chunks above 1 MiB, big-endian
+data, variable-length/compound/enum datatypes, attributes on existing
 files, and symbolic links. Reads of unsupported structures return
 `Unsupported`, never a misread; the writer refuses them before
 emitting a byte.
 
-### Chunked write gaps (v0.10.0 -> next chunk milestone)
+### Chunked write gaps (v0.17.0 -> next chunk milestone)
 
-- **Partial-edge chunks.** Chunk dims must divide their dataset
-  dims exactly, matching the reader; HDF5 allows chunks larger than
-  the remaining edge.
-- **Multi-leaf and deeper chunk B-trees.** One leaf holds 64 chunks;
-  larger grids need tree growth and descent on read.
-- **Streaming values above 1 MiB.** Chunked writes keep the v0.5.0
-  per-value cap; true streaming chunk emission is later work.
+- **Larger object counts.** More than 5,000 total chunks, more than 8
+  datasets, more than 8 links per group, and more than 7 explicit
+  groups need a larger metadata policy and, for groups, multi-SNOD
+  B-trees.
+- **True per-chunk streaming.** A chunk is still gathered into one
+  bounded buffer (at most 1 MiB); unfiltered chunks above 1 MiB would
+  need segment-wise payload writes and B-tree address planning.
+- **Continuation-block emission.** Headers stay under 4 KiB; larger
+  headers need continuation blocks and free-space handling.
 
 ### Attribute write gaps (v0.8.0 -> next attribute milestone)
 
@@ -123,7 +130,7 @@ emitting a byte.
 - **Shared datatype/dataspace references** inside attribute
   messages.
 
-### Read coverage still to come (v0.17.0+)
+### Read coverage still to come (v0.18.0+)
 
 Each of these is one milestone, promoted from `Unsupported` only
 with its own oracle fixtures:
@@ -135,7 +142,7 @@ with its own oracle fixtures:
 - **Committed dataspaces**: decode/resolve is present, but libhdf5
   2.0 has no `H5Scommit`; E2E needs a producer or a hand-built file.
 
-## Phases (v0.16.0 complete)
+## Phases (v0.17.0 complete)
 
 - v0.5.0: write path (v2 superblock + one contiguous dataset per
   file), layout planner, three structural lessons (K-sized nodes,
@@ -185,7 +192,8 @@ with its own oracle fixtures:
   datatype/dataspace references, dense shared attributes,
   caller-buffer header caps, and the `Hdf5_Spot.Shared` decoder.
 - v0.17.0: writer scale-up — partial-edge chunks, multi-leaf/deep v1
-  chunk B-tree, streaming chunk values, larger bounded metadata.
+  chunk B-tree (5,000 total chunks, 1 MiB metadata), and values above
+  1 MiB streamed from the caller pointer.
 - v0.18.0: streamed write metadata for unbounded chunk counts and
   dense/fractal-heap writes.
 - v1.0.0: stabilized C ABI, proof level above Silver on the parsing core,

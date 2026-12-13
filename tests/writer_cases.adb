@@ -14,6 +14,7 @@ with Hdf5_Spot.Stream_File;
 with Hdf5_Spot.Superblock; use Hdf5_Spot.Superblock;
 with Hdf5_Spot.Symbol; use Hdf5_Spot.Symbol;
 with Hdf5_Spot.Writer; use Hdf5_Spot.Writer;
+with Hdf5_Spot.V1_Chunk_Tree;
 with System;
 
 package body Writer_Cases is
@@ -27,8 +28,8 @@ package body Writer_Cases is
          Name_Len => 0, Name => [others => 0],
          D_Class => 0, D_Flags => 0, D_Size => 0,
          Data_Len => 0, Data => [others => 0])];
-   No_Stored : constant Chunk_Store_Array :=
-     [others => [others => 0]];
+   No_Stored : constant Chunk_Size_Array := [others => 0];
+   No_First  : constant Chunk_First_Array := [1 => 1, others => 0];
    No_Attrs_Specs : constant Spec_Attrs :=
      [others =>
         (Target_Len => 0, Target => [others => ' '],
@@ -362,7 +363,7 @@ package body Writer_Cases is
       D (3).D_Flags := Order_Float_LE;
       D (3).D_Size := 8;
       D (3).Data_Len := 64;
-      Plan_Multi_File (2, G, 3, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (2, G, 3, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = None, "multi plan ok, got " & Error'Image);
       Assert (L.N_Groups = 3, "root + 2 groups");
       Assert (L.N_Datasets = 3, "3 datasets");
@@ -457,14 +458,14 @@ package body Writer_Cases is
       D (1).D_Size := 1;
       D (1).Data_Len := 1;
       D (2) := D (1);
-      Plan_Multi_File (0, G, 2, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 2, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "dup paths malformed");
       --  Empty explicit group with no children is Unsupported.
       G (1).Len := 3;
       Set_Path (G (1).Text, "lonely");
       D (2).Path_Len := 1;
       Set_Path (D (2).Path, "b");
-      Plan_Multi_File (1, G, 2, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (1, G, 2, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = Unsupported, "empty group deferred");
       --  Nine datasets in root exceed the 8-link SNOD child.
       for I in 1 .. 8 loop
@@ -478,7 +479,7 @@ package body Writer_Cases is
          D (I).D_Size := 1;
          D (I).Data_Len := 1;
       end loop;
-      Plan_Multi_File (0, G, 8, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 8, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = None, "8 links fit, got " & Error'Image);
    end Test_Multi_Refusals;
 
@@ -588,6 +589,8 @@ package body Writer_Cases is
    AttrPlan_Case : aliased Runner.Test_Case;
    AttrRej_Case  : aliased Runner.Test_Case;
    AttrRt_Case   : aliased Runner.Test_Case;
+   TreeGeom_Case : aliased Runner.Test_Case;
+   Tree100_Case  : aliased Runner.Test_Case;
 
    procedure Test_Attr_Plan (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -631,7 +634,7 @@ package body Writer_Cases is
       D (1).D_Size := 4;
       D (1).Data_Len := 16;
 
-      Plan_Multi_File (1, G, 1, D, 0, No_Attrs, No_Stored, L0, Error);
+      Plan_Multi_File (1, G, 1, D, 0, No_Attrs, No_Stored, No_First, L0, Error);
       Assert (Error = None, "attr baseline plan ok");
 
       A (1).Name_Len := 7;
@@ -691,7 +694,7 @@ package body Writer_Cases is
       Assert (Attribute_Message_Size (A (2)) = 56, "group attr size 56");
       Assert (Attribute_Message_Size (A (3)) = 64, "dset attr size 64");
 
-      Plan_Multi_File (1, G, 1, D, 3, A, No_Stored, L1, Error);
+      Plan_Multi_File (1, G, 1, D, 3, A, No_Stored, No_First, L1, Error);
       Assert (Error = None, "attr plan ok, got " & Error'Image);
       Assert (L1.Groups (1).N_Attrs = 1, "root one attr");
       Assert (L1.Groups (2).N_Attrs = 1, "grp one attr");
@@ -749,19 +752,19 @@ package body Writer_Cases is
          Unsigned_8 (Character'Pos ('i')),
          Unsigned_8 (Character'Pos ('n')),
          Unsigned_8 (Character'Pos ('g'))];
-      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "unknown target refused");
 
       --  Duplicate name on the same target.
       A (1).Target_Len := 0;
       A (2) := A (1);
-      Plan_Multi_File (0, G, 1, D, 2, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 2, A, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "duplicate name refused");
 
       --  Value length must equal the element size.
       A (2) := A (1);
       A (1).Data_Len := 3;
-      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "short value refused");
       A (1).Data_Len := 4;
 
@@ -769,12 +772,12 @@ package body Writer_Cases is
       A (1).D_Class := Class_Floating;
       A (1).D_Size := 2;
       A (1).Data_Len := 2;
-      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, No_First, L, Error);
       Assert (Error = Unsupported, "float16 refused");
       A (1).D_Class := 9;
       A (1).D_Size := 4;
       A (1).Data_Len := 4;
-      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, No_First, L, Error);
       Assert (Error = Unsupported, "unknown class refused");
 
       --  Nine attributes on one object exceed the per-object cap.
@@ -788,7 +791,7 @@ package body Writer_Cases is
          A (K).Name (1) :=
            Unsigned_8 (Character'Pos ('a') + Unsigned_8 (K));
       end loop;
-      Plan_Multi_File (0, G, 1, D, 9, A, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 9, A, No_Stored, No_First, L, Error);
       Assert (Error = Unsupported, "9 attrs on one object refused");
    end Test_Attr_Refusals;
 
@@ -949,14 +952,14 @@ package body Writer_Cases is
       D (1).D_Size := 4;
       D (1).Data_Len := 64;
 
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L0, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L0, Error);
       Assert (Error = None, "contiguous baseline ok, got " & Error'Image);
       Assert (not L0.Datasets (1).Is_Chunked, "baseline not chunked");
 
       D (1).Chunk_Rank := 2;
       D (1).Chunk_Dims (1) := 2;
       D (1).Chunk_Dims (2) := 2;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L1, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L1, Error);
       Assert (Error = None, "chunked plan ok, got " & Error'Image);
       Assert (L1.Datasets (1).Is_Chunked, "marked chunked");
       Assert (L1.Datasets (1).Chunk_Count = 4, "four chunks");
@@ -980,7 +983,7 @@ package body Writer_Cases is
                                  others => 0],
          D_Class => Class_Fixed_Point, D_Flags => Order_Signed_LE,
          D_Size => 4, Data_Len => 4, Data => [7, 0, 0, 0, others => 0]);
-      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, L2, Error);
+      Plan_Multi_File (0, G, 1, D, 1, A, No_Stored, No_First, L2, Error);
       Assert (Error = None, "chunk+attr plan ok, got " & Error'Image);
       Assert (L2.Datasets (1).Chunk_Count = 4, "chunks kept with attr");
       Assert (L2.Datasets (1).N_Attrs = 1, "attribute placed");
@@ -1022,27 +1025,28 @@ package body Writer_Cases is
 
       --  Chunk rank must equal the dataset rank.
       D (1).Chunk_Rank := 1;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "chunk rank mismatch refused");
       D (1).Chunk_Rank := 2;
 
-      --  Chunk dims divide their dataset dims.
+      --  Chunk dims may leave a partial edge.
       D (1).Chunk_Dims (1) := 3;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L, Error);
-      Assert (Error = Bad_Layout, "non-dividing chunk refused");
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L, Error);
+      Assert (Error = None, "partial-edge chunk accepted");
+      Assert (L.Datasets (1).Chunk_Count = 4, "edge grid is ceil");
       D (1).Chunk_Dims (1) := 0;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = Bad_Layout, "zero chunk refused");
       D (1).Chunk_Dims (1) := 2;
 
-      --  At most 64 chunks (one leaf).
-      D (1).Dims (1) := 65;
+      --  The global pool caps the total chunk count.
+      D (1).Dims (1) := 5_001;
       D (1).Dims (2) := 1;
       D (1).Chunk_Dims (1) := 1;
       D (1).Chunk_Dims (2) := 1;
-      D (1).Data_Len := 65 * 4;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L, Error);
-      Assert (Error = Unsupported, "65 chunks refused");
+      D (1).Data_Len := 5_001 * 4;
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L, Error);
+      Assert (Error = Unsupported, "5,001 chunks refused");
 
       --  One chunk must fit the 1 MiB read cap.
       D (1).Dims (1) := 300_000;
@@ -1050,7 +1054,7 @@ package body Writer_Cases is
       D (1).Chunk_Dims (1) := 300_000;
       D (1).Chunk_Dims (2) := 1;
       D (1).Data_Len := 300_000 * 4;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L, Error);
       Assert (Error = Unsupported, "over-cap chunk refused");
    end Test_Chunk_Refusals;
 
@@ -1169,7 +1173,7 @@ package body Writer_Cases is
       G : Group_In_Array;
       D : Dataset_In_Array;
       L0, L1, L2 : Multi_Layout;
-      Store : Chunk_Store_Array := [others => [others => 0]];
+      Store : Chunk_Size_Array := [others => 0];
       Error : Error_Kind;
    begin
       for I in G'Range loop
@@ -1196,22 +1200,18 @@ package body Writer_Cases is
       D (1).Chunk_Dims (1) := 2;
       D (1).Chunk_Dims (2) := 2;
 
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L0, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L0, Error);
       Assert (Error = None, "plain chunk plan ok, got " & Error'Image);
 
       --  Shuffle only: one 32-byte filter body, stored = logical.
       D (1).Chunk_Filter := Filter_Shuffle;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, L1, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, No_Stored, No_First, L1, Error);
       Assert (Error = None, "shuffle plan ok, got " & Error'Image);
       Assert (L1.Datasets (1).Header_Size =
         L0.Datasets (1).Header_Size + 40, "shuffle header grew by 40");
-      for E in 1 .. 4 loop
-         Assert (L1.Datasets (1).Chunk_Stored (E) = 16,
-           "shuffle stored is logical");
-      end loop;
-      Assert (L1.Datasets (1).Chunk_Addr (1) = L1.Datasets (1).Data_Addr,
+      Assert (L1.Chunk_Addr (1) = L1.Datasets (1).Data_Addr,
         "first chunk at payload start");
-      Assert (L1.Datasets (1).Chunk_Addr (4) =
+      Assert (L1.Chunk_Addr (4) =
         L1.Datasets (1).Data_Addr + 48, "fourth chunk offset");
       Assert (L1.Eof_At = L1.Datasets (1).Data_Addr + 64,
         "shuffle payload end");
@@ -1219,23 +1219,22 @@ package body Writer_Cases is
       --  Shuffle + deflate: two filter bodies, stored sizes supplied.
       D (1).Chunk_Filter := Filter_Shuffle_Deflate;
       D (1).Chunk_Level := 4;
-      Store (1) (1) := 9;
-      Store (1) (2) := 10;
-      Store (1) (3) := 11;
-      Store (1) (4) := 12;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L2, Error);
+      Store (1) := 9;
+      Store (2) := 10;
+      Store (3) := 11;
+      Store (4) := 12;
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L2, Error);
       Assert (Error = None, "filtered plan ok, got " & Error'Image);
       Assert (L2.Datasets (1).Header_Size =
         L0.Datasets (1).Header_Size + 64, "two filters grow by 64");
-      Assert (L2.Datasets (1).Chunk_Stored (1 .. 4) = [9, 10, 11, 12],
-        "stored sizes kept");
-      Assert (L2.Datasets (1).Chunk_Addr (1) = L2.Datasets (1).Data_Addr,
+      Assert (Store (1 .. 4) = [9, 10, 11, 12], "stored sizes kept");
+      Assert (L2.Chunk_Addr (1) = L2.Datasets (1).Data_Addr,
         "first stored chunk start");
-      Assert (L2.Datasets (1).Chunk_Addr (2) =
+      Assert (L2.Chunk_Addr (2) =
         L2.Datasets (1).Data_Addr + 9, "second stored chunk start");
-      Assert (L2.Datasets (1).Chunk_Addr (3) =
+      Assert (L2.Chunk_Addr (3) =
         L2.Datasets (1).Data_Addr + 19, "third stored chunk start");
-      Assert (L2.Datasets (1).Chunk_Addr (4) =
+      Assert (L2.Chunk_Addr (4) =
         L2.Datasets (1).Data_Addr + 30, "fourth stored chunk start");
       Assert (L2.Eof_At = L2.Datasets (1).Data_Addr + 42,
         "payload end is the stored sum");
@@ -1247,7 +1246,7 @@ package body Writer_Cases is
       G : Group_In_Array;
       D : Dataset_In_Array;
       L : Multi_Layout;
-      Store : Chunk_Store_Array := [others => [others => 0]];
+      Store : Chunk_Size_Array := [others => 0];
       Error : Error_Kind;
    begin
       for I in G'Range loop
@@ -1276,37 +1275,113 @@ package body Writer_Cases is
 
       --  A filter on a contiguous dataset is malformed.
       D (1).Chunk_Filter := Filter_Deflate;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = Bad_Layout, "filter needs chunks");
 
       --  Level above 9 is malformed.
       D (1).Chunk_Filter := Filter_Shuffle_Deflate;
       D (1).Chunk_Level := 10;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = Bad_Layout, "level 10 refused");
       D (1).Chunk_Level := 4;
 
       --  Deflate needs measured stored sizes.
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = Bad_Layout, "missing stored size refused");
-      Store (1) (1) := 16;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Store (1) := 16;
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = Bad_Layout, "partial stored sizes refused");
 
-      Store (1) (1) := Max_Stored_Chunk + 1;
+      Store (1) := Max_Stored_Chunk + 1;
       for E in 2 .. 4 loop
-         Store (1) (E) := 16;
+         Store (E) := 16;
       end loop;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = Bad_Layout, "over-cap stored size refused");
 
       --  Shuffle alone ignores supplied sizes and stores the logical.
       D (1).Chunk_Filter := Filter_Shuffle;
-      Store (1) (1) := 1;
-      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, L, Error);
+      Store (1) := 1;
+      Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
       Assert (Error = None, "shuffle ignores supplied sizes");
-      Assert (L.Datasets (1).Chunk_Stored (1) = 16, "shuffle stored logical");
+      Assert (L.Chunk_Addr (1) = L.Datasets (1).Data_Addr,
+        "shuffle payload starts at the first chunk");
    end Test_Filter_Refusals;
+
+   procedure Test_Tree_Geometry (T : in out Case_T) is
+      pragma Unreferenced (T);
+   begin
+      Assert (Chunk_Tree_Nodes (1) = 1, "one chunk is one leaf");
+      Assert (Chunk_Tree_Nodes (64) = 1, "64 chunks fit one leaf");
+      Assert (Chunk_Tree_Nodes (65) = 3, "65 chunks add a root");
+      Assert (Chunk_Tree_Nodes (4_096) = 65, "4,096 chunks = 64 + root");
+      Assert (Chunk_Tree_Nodes (5_000) = 82,
+        "5,000 chunks = 79 + 2 + root");
+      Assert (Chunk_Tree_Levels (1) = 1, "one level");
+      Assert (Chunk_Tree_Levels (64) = 1, "leaf level");
+      Assert (Chunk_Tree_Levels (65) = 2, "two levels");
+      Assert (Chunk_Tree_Levels (4_096) = 2, "two levels at 64 leaves");
+      Assert (Chunk_Tree_Levels (4_097) = 3, "three levels past 64 leaves");
+      Assert (Chunk_Tree_Levels (5_000) = 3, "depth 3 at 5,000");
+      Assert (Chunk_Tree_Bytes (8, 5_000) = 82 * Chunk_Btree_Size (8),
+        "rank-8 depth-3 tree bytes");
+   end Test_Tree_Geometry;
+
+   procedure Test_Chunk_Tree_100 (T : in out Case_T) is
+      pragma Unreferenced (T);
+      use Hdf5_Spot.V1_Chunk_Tree;
+      Nodes : constant Natural := Chunk_Tree_Nodes (100);
+      Buf   : Byte_Buffer
+        (1 .. Buffer_Index (Chunk_Tree_Bytes (1, 100)));
+      Stored : Chunk_Size_Array := [others => 16];
+      Addrs  : Chunk_Offset_Array := [others => 0];
+      Dims   : Dim_Array := [1 => 100, others => 0];
+      CDims  : Dim_Array := [1 => 1, others => 0];
+      Last   : Natural := 0;
+      E      : Error_Kind;
+      Root   : Header;
+      Leaf1  : Header;
+      Leaf2  : Header;
+      Raw    : Chunk_Raw;
+      Org    : Dim_Array;
+      Rsv    : Unsigned_64;
+      Child  : File_Offset;
+   begin
+      Encode_Chunk_Tree
+        (Buf, Last, 1, Dims, CDims, 100, Stored, Addrs, 1, 0,
+         Nodes, 4, E);
+      Assert (E = None, "tree encodes, got " & E'Image);
+      Assert (Nodes = 3, "100 chunks use three nodes");
+      Assert (Last = Chunk_Tree_Bytes (1, 100), "block length");
+
+      Parse_Header (Buf, 4_193, 8, Root, E);
+      Assert (E = None, "root parses, got " & E'Image);
+      Assert (Root.Level = 1, "root level 1");
+      Assert (Root.Used = 2, "root has two children");
+
+      Decode_Entry (Buf, 4_193, 8, 1, 0, Root, Raw, Org, Rsv, E);
+      Assert (E = None and then Raw.Addr = 0, "first leaf child");
+      Assert (Org (1) = 0, "first child key at 0");
+      Decode_Entry (Buf, 4_193, 8, 1, 1, Root, Raw, Org, Rsv, E);
+      Assert (E = None and then Raw.Addr = File_Offset (Chunk_Btree_Size (1)),
+        "second leaf child");
+      Assert (Org (1) = 64, "second child key at 64");
+
+      Parse_Header (Buf, 1, 8, Leaf1, E);
+      Assert (E = None and then Leaf1.Level = 0 and then Leaf1.Used = 64,
+        "first leaf is full");
+      Assert (Leaf1.Right = File_Offset (Chunk_Btree_Size (1)),
+        "first leaf right sibling");
+      Parse_Header
+        (Buf, Buffer_Index (Chunk_Btree_Size (1) + 1), 8, Leaf2, E);
+      Assert (E = None and then Leaf2.Level = 0 and then Leaf2.Used = 36,
+        "second leaf is partial");
+      Assert (Leaf2.Left = 0, "second leaf left sibling");
+      Decode_Entry
+        (Buf, Buffer_Index (Chunk_Btree_Size (1) + 1), 8, 1, 0,
+         Leaf2, Raw, Org, Rsv, E);
+      Assert (E = None and then Org (1) = 64, "second leaf starts at 64");
+   end Test_Chunk_Tree_100;
 
    procedure Test_Filter_Round_Trip (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -1487,6 +1562,10 @@ package body Writer_Cases is
         Test_Filter_Refusals'Access);
       Runner.Create (FiltRt_Case, "filter round trip",
         Test_Filter_Round_Trip'Access);
+      Runner.Create (TreeGeom_Case, "tree geometry",
+        Test_Tree_Geometry'Access);
+      Runner.Create (Tree100_Case, "chunk tree 100",
+        Test_Chunk_Tree_100'Access);
       S.Add_Test (Jenkins_Case'Access);
       S.Add_Test (Sb_Case'Access);
       S.Add_Test (Plan_Case'Access);
@@ -1509,6 +1588,8 @@ package body Writer_Cases is
       S.Add_Test (FiltPlan_Case'Access);
       S.Add_Test (FiltRej_Case'Access);
       S.Add_Test (FiltRt_Case'Access);
+      S.Add_Test (TreeGeom_Case'Access);
+      S.Add_Test (Tree100_Case'Access);
       return S;
    end Suite;
 

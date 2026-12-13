@@ -138,8 +138,8 @@ pref:M_V160 a pref:Milestone ;
     pref:status "complete" .
 
 pref:M_V170 a pref:Milestone ;
-    rdfs:label "v0.17.0 writer scale-up: partial edges, multi-leaf chunk B-tree, streaming chunk values" ;
-    pref:status "not-started" .
+    rdfs:label "v0.17.0 writer scale-up: partial edges, multi-leaf/deep chunk B-tree (5,000 chunks, 1 MiB metadata), values above 1 MiB" ;
+    pref:status "complete" .
 
 pref:M_V180 a pref:Milestone ;
     rdfs:label "v0.18.0 streamed write metadata: unbounded chunk counts and dense/fractal-heap writes" ;

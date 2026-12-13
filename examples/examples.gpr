@@ -16,7 +16,7 @@ project Examples is
                  "list_attrs.adb", "read_attr.adb",
                  "write_dataset.adb", "write_multi.adb",
                  "write_attrs.adb", "write_chunked.adb",
-                 "write_filtered.adb");
+                 "write_filtered.adb", "write_scaled.adb");
    for Create_Missing_Dirs use "True";
 
    package Compiler is
