@@ -142,7 +142,11 @@ pref:M_V170 a pref:Milestone ;
     pref:status "complete" .
 
 pref:M_V180 a pref:Milestone ;
-    rdfs:label "v0.18.0 streamed write metadata: unbounded chunk counts and dense/fractal-heap writes" ;
+    rdfs:label "v0.18.0 streamed chunk metadata: per-leaf/per-level v1 B-tree writing up to 100,000,000 chunks, depth 4, headers after payloads, one-pass filters" ;
+    pref:status "complete" .
+
+pref:M_V190 a pref:Milestone ;
+    rdfs:label "v0.19.0 dense/fractal-heap writes for groups and attributes" ;
     pref:status "not-started" .
 
 pref:D_StreamingFirst a pref:Decision ;

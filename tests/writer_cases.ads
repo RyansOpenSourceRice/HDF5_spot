@@ -35,6 +35,8 @@ package Writer_Cases is
    procedure Test_Filter_Round_Trip (T : in out Case_T);
    procedure Test_Tree_Geometry (T : in out Case_T);
    procedure Test_Chunk_Tree_100 (T : in out Case_T);
+   procedure Test_Stream_Plan (T : in out Case_T);
+   procedure Test_Node_Codec (T : in out Case_T);
    procedure Test_Attr_Plan (T : in out Case_T);
    procedure Test_Attr_Refusals (T : in out Case_T);
    procedure Test_Attr_Round_Trip (T : in out Case_T);

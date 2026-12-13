@@ -540,5 +540,54 @@ sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/c_large.h5"
   fi
 fi
 
+# ---- 12. streamed chunk metadata: >5,000 chunks, depth 4 (v0.18.0)
+if python3 -c "import h5py" >/dev/null 2>&1; then
+  "$BIN/write_unbounded" "$TMP/unbounded.h5" || {
+    echo "FAIL unbounded producer"
+    exit 1
+  }
+  for spec in     "deep:np.arange(300000,dtype=np.int32)"     "pairs:((np.arange(200000)*7) % 65536).astype(np.int32)"     "grid:(np.arange(33*17)+1).reshape(33,17).astype(np.int32)" \
+    "cube:(np.arange(256)+1).reshape(2,2,2,2,2,2,2,2).astype(np.int32)"; do
+    name=${spec%%:*}
+    expr=${spec#*:}
+    python3 -c "import h5py,numpy as np,sys; \
+a=h5py.File(sys.argv[1],'r')['$name'][...]; \
+w=$expr; \
+sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/unbounded.h5"
+    if [ $? -eq 0 ]; then
+      ok "our writer/h5py agree streamed $name"
+    else
+      no "our writer/h5py agree streamed $name"
+    fi
+  done
+  if "$BIN/read_dataset" "$TMP/unbounded.h5" /deep > "$TMP/deep.got" &&
+     python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['deep'][...].tobytes())" \
+       "$TMP/unbounded.h5" > "$TMP/deep.want" &&
+     cmp -s "$TMP/deep.got" "$TMP/deep.want"; then
+    ok "our reader agrees on the depth-4 tree"
+  else
+    no "our reader agrees on the depth-4 tree"
+  fi
+  if h5dump -d /deep "$TMP/unbounded.h5" 2>/dev/null | \
+       grep -q "(299999): 299999"; then
+    ok "h5dump reads the 300,000-chunk tree"
+  else
+    no "h5dump reads the 300,000-chunk tree"
+  fi
+  if "$BIN/e2e_c_chunk_large" "$TMP/c_chunk.h5" >/dev/null; then
+    python3 -c "import h5py,numpy as np,sys; \
+a=h5py.File(sys.argv[1],'r')['c'][...]; \
+w=(np.arange(6000)*3).astype(np.int32); \
+sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/c_chunk.h5"
+    if [ $? -eq 0 ]; then
+      ok "C API 6,000-chunk streamed value"
+    else
+      no "C API 6,000-chunk streamed value"
+    fi
+  else
+    no "C API 6,000-chunk streamed value"
+  fi
+fi
+
 echo "compat: $pass passed, $fail failed"
 exit "$fail"

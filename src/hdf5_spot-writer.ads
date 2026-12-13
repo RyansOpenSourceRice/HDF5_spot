@@ -39,29 +39,42 @@ package Hdf5_Spot.Writer is
 
    --  Multi-file bounds (bounded subsets of spec-unbounded
    --  structures): group and dataset counts, path lengths, and the
-   --  metadata image. Values stream per dataset (1 MiB each, the
-   --  v0.5.0 cap retained); only metadata is buffered.
+   --  buffered header image. Values stream from the caller pointer
+   --  without a per-value cap; chunk-tree regions are streamed too.
    Max_Write_Groups : constant Positive := 8;
    Max_Write_Datasets : constant Positive := 8;
    Max_Write_Path : constant Positive := 256;
-   --  Metadata budget. A multi-level chunk B-tree can need up to 82
-   --  nodes for one 5,000-chunk rank-8 dataset (about 470 KiB), so
-   --  the image moves to 1 MiB. The budget is shared by every object
-   --  in the file; the planner refuses a combination that does not
-   --  fit.
+   --  Buffered header-metadata budget (1 MiB), shared by every object
+   --  in the file. The streamed planner charges only the fixed header
+   --  image to it; chunk-tree regions are reserved after Header_End
+   --  and written in place. The legacy bounded planner also charges
+   --  its tree block to this budget.
    Max_Write_Meta : constant Positive := 1_048_576;
 
-   --  Chunked-write subset (v0.17.0). Chunk dims need only be at
-   --  most their dataset dim, so edge chunks are partial; the writer
-   --  stores the full chunk shape with the out-of-edge region zeroed.
-   --  Max_Write_Chunks is a *total* budget across the file, shared by
-   --  every chunked dataset through Chunk_First/Chunk_Count. A v1
-   --  chunk B-tree node holds 2K entries with K=32.
-   Max_Write_Chunks : constant Positive := 5_000;
+   --  Chunked-write subset. Chunk dims need only be at most their
+   --  dataset dim, so edge chunks are partial; the writer stores the
+   --  full chunk shape with the out-of-edge region zeroed. A v1 chunk
+   --  B-tree node holds 2K entries with K=32.
    Chunk_Btree_K    : constant Positive := 32;
 
-   --  Bound on the nodes in one chunk B-tree built from at most
-   --  Max_Write_Chunks entries: 79 leaves + 2 level-1 nodes + root.
+   --  Legacy bounded planner budget (v0.17.0): a *total* pool across
+   --  the file used by Plan_Multi_File and Encode_Chunk_Tree. The
+   --  streamed planner (v0.18.0) has no pool; it keeps this constant
+   --  only for the bounded compatibility path and its tests.
+   Max_Write_Chunks : constant Positive := 5_000;
+
+   --  Streamed chunk-count ceiling (v0.18.0). The planner, tree
+   --  geometry, and writer build metadata in per-node/per-leaf
+   --  windows, so memory no longer scales with the chunk count; this
+   --  cap only keeps the per-file address arithmetic inside 64 bits
+   --  and the level/node counters inside Natural. 100 million
+   --  one-element chunks already need a multi-gigabyte chunk tree,
+   --  far past any practical single-file run today.
+   Max_Stream_Chunks : constant Positive := 100_000_000;
+   Max_Stream_Levels : constant Positive := 8;
+
+   --  Bound on the nodes in one legacy chunk B-tree (79 leaves + two
+   --  level-1 nodes + root at 5,000 chunks).
    Max_Write_Tree_Nodes : constant Positive := 96;
 
    --  Chunk filter selection (v0.10.0), mirroring libhdf5's filter
@@ -349,7 +362,14 @@ package Hdf5_Spot.Writer is
       Chunk_Stored : Chunk_Size_Array;
       Chunk_Addr : Chunk_Offset_Array;
       Eof_At     : File_Offset;
+      --  Meta_End is the first payload byte (headers plus any chunk
+      --  tree regions). Header_End is the end of the buffered,
+      --  fixed-size header image; for streamed plans the chunk tree
+      --  regions sit between Header_End and Meta_End and are written
+      --  in place, not buffered.
       Meta_End   : File_Offset;
+      Header_End : File_Offset;
+      Payload_Start : File_Offset;
    end record;
 
    --  Validate multi-object requests and assign every address: root
@@ -381,6 +401,74 @@ package Hdf5_Spot.Writer is
       Chunk_First : Chunk_First_Array;
       Layout     : out Multi_Layout;
       Error      : out Error_Kind);
+
+   --  Streamed planner (v0.18.0). Same object rules as
+   --  Plan_Multi_File, but chunk counts are bounded only by
+   --  Max_Stream_Chunks and the chunk B-tree regions are reserved
+   --  between Header_End and Meta_End instead of being buffered in
+   --  the 1 MiB metadata image. Per-chunk payload addresses are not
+   --  known until the payload pass, so Data_Addr/Eof_At are zero on
+   --  return; Create_Multi_File records them during the write.
+   procedure Plan_Multi_File_Streamed
+     (N_Groups   : Natural;
+      Group_Paths: Group_In_Array;
+      N_Datasets : Natural;
+      Datasets   : Dataset_In_Array;
+      N_Attrs    : Natural;
+      Attrs      : Attr_In_Array;
+      Layout     : out Multi_Layout;
+      Error      : out Error_Kind);
+
+   --  One chunk B-tree entry (leaf: chunk origin, stored size, and
+   --  payload address; internal: first key of the child and the
+   --  child node address). Encode_Chunk_Node writes a complete v1
+   --  B-tree node (header, Used entries, terminator key) into Buf.
+   type Chunk_Node_Entry is record
+      Origin : Dim_Array;
+      Stored : Natural;
+      Addr   : File_Offset;
+   end record;
+
+   type Chunk_Node_Entry_Array is
+     array (Positive range <>) of Chunk_Node_Entry;
+
+   procedure Encode_Chunk_Node
+     (Buf       : in out Byte_Buffer;
+      Rank      : Natural;
+      Level     : Natural;
+      Entries   : Chunk_Node_Entry_Array;
+      Term      : Chunk_Node_Entry;
+      Term_Edge : Boolean;
+      Left      : File_Offset;
+      Right     : File_Offset;
+      Elem_Size : Natural;
+      Error     : out Error_Kind)
+   with
+     Pre => Rank in 1 .. Max_Dims
+       and then Buf'First = 1
+       and then Buf'Length = Chunk_Btree_Size (Rank)
+       and then Entries'First = 1
+       and then Entries'Length in 1 .. 2 * Chunk_Btree_K
+       and then Elem_Size in 1 | 2 | 4 | 8
+       and then Level <= 255;
+
+   --  Read back the first key, terminator key, and level/used counts
+   --  from a node this writer just emitted: the inverse of
+   --  Encode_Chunk_Node, used by the round-trip codec test. Returns
+   --  Bad_Layout for a node that is not a well-formed TREE block.
+   procedure Decode_Chunk_Node_Keys
+     (Buf       : Byte_Buffer;
+      Rank      : Natural;
+      Level     : out Natural;
+      Used      : out Natural;
+      First     : out Chunk_Node_Entry;
+      Term      : out Chunk_Node_Entry;
+      Term_Edge : out Boolean;
+      Error     : out Error_Kind)
+   with
+     Pre => Rank in 1 .. Max_Dims
+       and then Buf'First = 1
+       and then Buf'Length = Chunk_Btree_Size (Rank);
 
    --  Encode one version-1 SNOD node with N link entries (cache
    --  type none, remaining entries zero). Needs Snod_1_Size bytes.
@@ -443,26 +531,32 @@ package Hdf5_Spot.Writer is
    function Chunk_Btree_Size (Rank : Natural) return Natural
    with
      Pre => Rank in 1 .. Max_Dims,
-     Post => Chunk_Btree_Size'Result in 2_096 .. 5_736;
+     Post => Chunk_Btree_Size'Result in 2_096 .. 5_736
+       and then Chunk_Btree_Size'Result
+         = 24 + Chunk_Btree_K * 2
+                * (8 + (Rank + 1) * 8 + 8)
+              + (8 + (Rank + 1) * 8);
 
    --  Number of levels and nodes in a v1 chunk B-tree built from
    --  Count chunks: leaves are packed full (2K entries), internal
    --  nodes hold 2K children, and the last level is the root.
    function Chunk_Tree_Levels (Count : Natural) return Natural
    with
-     Pre => Count in 1 .. Max_Write_Chunks,
-     Post => Chunk_Tree_Levels'Result in 1 .. 3;
+     Pre => Count in 1 .. Max_Stream_Chunks,
+     Post => Chunk_Tree_Levels'Result in 1 .. Max_Stream_Levels;
 
    function Chunk_Tree_Nodes (Count : Natural) return Natural
    with
-     Pre => Count in 1 .. Max_Write_Chunks,
-     Post => Chunk_Tree_Nodes'Result in 1 .. Max_Write_Tree_Nodes;
+     Pre => Count in 1 .. Max_Stream_Chunks,
+     Post => Chunk_Tree_Nodes'Result >= 1;
 
-   function Chunk_Tree_Bytes (Rank : Natural; Count : Natural) return Natural
+   function Chunk_Tree_Bytes
+     (Rank : Natural; Count : Natural) return Unsigned_64
    with
      Pre => Rank in 1 .. Max_Dims
-       and then Count in 1 .. Max_Write_Chunks,
-     Post => Chunk_Tree_Bytes'Result in 2_096 .. Max_Write_Meta;
+       and then Count in 1 .. Max_Stream_Chunks,
+     Post => Chunk_Tree_Bytes'Result
+       >= Unsigned_64 (Chunk_Btree_Size (Rank));
 
    --  Encode one v1 chunk B-tree (TREE, type 1) covering
    --  Count chunks from the global slices Stored/Addrs starting at

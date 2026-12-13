@@ -20,11 +20,12 @@ is SPARK Silver plus tests — not the end state.
 > little-endian integer/float attributes, old-style groups,
 > new-style compact links, and dense (fractal-heap + v2 B-tree)
 > groups/attributes) through a streaming API, writes nested
-> multi-dataset files (8 groups / 8 datasets / 1 MiB metadata caps)
-> of contiguous or chunked little-endian integer/float datasets
-> (5,000 total chunks, multi-leaf/deep v1 B-trees, partial edges,
-> 1 MiB per chunk), unfiltered or with shuffle, deflate, or
-> shuffle+deflate filters, streams contiguous values of any size,
+> multi-dataset files (8 groups / 8 datasets / 1 MiB buffered-header
+> cap) of contiguous or chunked little-endian integer/float datasets
+> (streamed multi-level v1 B-trees up to 100,000,000 chunks per
+> dataset, partial edges, 1 MiB per chunk), unfiltered or with
+> shuffle, deflate, or shuffle+deflate filters, streams contiguous
+> values of any size,
 > with creation-time scalar attributes (8 per object, 64 bytes each),
 > and reads chunked
 > datasets (any chunk index kind, any chunk count, partial edges,

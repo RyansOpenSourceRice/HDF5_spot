@@ -1,4 +1,4 @@
-# DESIGN — hdf5_spot v0.17.0
+# DESIGN — hdf5_spot v0.18.0
 
 Audience: the next maintainer re-deriving the architecture. `SPECIFICATION.md`
 is the contract; this file is the reasoning. `ROADMAP.md` is the direction.
@@ -440,7 +440,9 @@ Proof remains bounded: `--steps=20000`, `--ce-steps=1000`,
 `--timeout=10`, `--memlimit=2000`. A check that exceeds the budget
 reports unproved and fails the gate instead of exhausting memory.
 Belt-and-braces, `scripts/prove.sh` runs flow and Silver under a
-hard `ulimit -v` (6 GiB by default), samples engine RSS into
+hard `ulimit -v` (8 GiB by default from v0.18.0; the full project
+outgrew the v0.17 6 GiB virtual-address cap while RSS stayed near
+2.5 GiB), samples engine RSS into
 `proof/logs/`, and leaves Why3 sessions in place so an interrupted
 run resumes rather than restarting cold.
 
@@ -660,7 +662,11 @@ unproved, project peak engine RSS 2,162 MiB under the 6 GiB per-tool
 address-space cap.
 
 A cold gate after v0.17.0: flow 576 checks, Silver 3,541 checks, zero
-unproved, project peak engine RSS 2,535 MiB under the same cap.
+unproved, project peak engine RSS 2,535 MiB under the then-6 GiB cap.
+
+A cold gate after v0.18.0: flow 604 checks, Silver 3,815 checks, zero
+unproved, project peak engine RSS 2,523 MiB under the 8 GiB per-tool
+address-space cap.
 
 ## Chunked writes: measured facts and layering (v0.17.0)
 
@@ -709,6 +715,64 @@ contract, and the encoder is covered by the 100- and 4,995-chunk
 differential fixtures, partial edges, filters, and h5py/h5dump reads.
 This is a deliberate proof-boundary exception like `Stream_File` and
 `C_API`, not an unproved parser.
+
+### Streamed chunk metadata (v0.18.0)
+
+The v0.17 pool made memory scale with the chunk count: every chunk
+put a stored size and an address into fixed arrays, and the planner
+buffered the whole tree in the 1 MiB metadata image. v0.18.0 removes
+both dependencies for chunked writes:
+
+- `Chunk_Tree_Levels/Nodes` are closed-form/loop geometry up to
+  `Max_Stream_Chunks` = 100,000,000. `Chunk_Tree_Bytes` is 64-bit.
+- `Plan_Multi_File_Streamed` lays out headers, then one reserved
+  tree region per chunked dataset, then the payload start. It does
+  not take stored sizes or chunk addresses, so it cannot depend on
+  the payload pass.
+- Payloads are written first. Each chunk is gathered, filtered once,
+  written at the running address, and its stored size and address
+  enter the current 64-entry leaf window. The leaf is emitted when
+  the next chunk's stored size is known, because that becomes the
+  non-last terminator key. A cascade keeps at most 64 boundary
+  records per level and emits each parent as soon as its children
+  complete. Only one node buffer is live.
+- Headers are encoded last and written at offset 0, because a
+  dataset's `Data_Addr` depends on the compressed byte totals of all
+  earlier datasets. The superblock's end-of-file address is final at
+  that point too. The reserved tree regions sit between
+  `Header_End` and `Meta_End` (`Payload_Start`), so the header image
+  stays a bounded 1 MiB and trees are written in place.
+
+Measured fixtures and checks:
+
+- 300,000 one-element int32 chunks: 4,688 leaves + 74 level-1 +
+  2 level-2 + root = 4,765 nodes, depth 4, 9,987,440 rank-1 tree
+  bytes. h5py, h5dump, our reader, and `read_direct_chunk` agree.
+- 100,000 two-element int32 chunks with shuffle+deflate: 1,563
+  leaves + 25 level-1 + root = 1,589 nodes, depth 3. The filter
+  stream is compressed once and the measured size is the B-tree key;
+  h5py and our reader reproduce all 200,000 values.
+- A 6,000-chunk C API write crosses the old pool; h5py reads it.
+- A rank-8 2×2×2×2×2×2×2×2 cube with one-element chunks: 256 chunks,
+  four leaves plus a root, 5 nodes at the maximum 5,736-byte node /
+  80-byte key shape. h5py and our reader agree.
+
+The leaf-window boundary exposed one ordering bug worth recording:
+the parent cascade reused the leaf-entry scratch array, so a new
+leaf's first entry could take a parent's stored size instead of its
+own. Keeping the current chunk's stored size in a dedicated scalar
+fixed it; the first failing chunk was exactly the first chunk after
+a leaf boundary.
+
+The streamed node codec (`Encode_Chunk_Node`,
+`Decode_Chunk_Node_Keys`) and the geometry are SPARK-On; the
+orchestration lives in SPARK-Off `Groups` with `Stream_File`, like
+the rest of the traversal code. The legacy
+`Encode_Chunk_Tree` remains the one SPARK-Off encoder with a proved
+Pre/Post contract, because its 5,000-chunk arithmetic exceeded the
+per-check budget; it still backs `Plan_Multi_File` and the bounded
+tests. This is a deliberate proof-boundary exception like
+`Stream_File` and `C_API`, not an unproved parser.
 
 ## Chunked reads: measured facts and layering (v0.13.0)
 

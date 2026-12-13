@@ -183,14 +183,17 @@ package Hdf5_Spot.Groups is
    type Attr_Spec_Array is
      array (Positive range 1 .. Max_Write_Attrs) of Attr_Spec;
 
-   --  Create a new file with nested groups and contiguous datasets:
-   --  v2 superblock, one object header per group (B-tree, SNOD,
-   --  heap sized for its links), one v1 dataset header per dataset,
-   --  then each value streamed from its Data_Addr. Group_Paths
-   --  exclude root; dataset parents auto-create intermediate groups
-   --  (h5py norm). Children sort by name bytes; empty groups,
-   --  over-cap links, and metadata above Max_Write_Meta are
-   --  Unsupported. Values above Max_Read_Chunk are No_Space.
+   --  Create a new file with nested groups and contiguous or chunked
+   --  datasets: v2 superblock, one object header per group (B-tree,
+   --  SNOD, heap sized for its links), one v1 dataset header per
+   --  dataset, then each value streamed from its Data_Addr. Group
+   --  paths exclude root; dataset parents auto-create intermediate
+   --  groups (h5py norm). Children sort by name bytes; empty groups,
+   --  over-cap links, and buffered header metadata above
+   --  Max_Write_Meta are Unsupported. Chunked requests use the
+   --  streamed writer, so chunk counts are bounded only by
+   --  Max_Stream_Chunks; chunk-tree regions live outside the header
+   --  image. Contiguous values stream in Max_Read_Chunk segments.
    --  Existing files are truncated; partial files may remain on
    --  Io_Error.
    --

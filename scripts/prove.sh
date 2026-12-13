@@ -17,7 +17,7 @@
 #   scripts/prove.sh --flow     # flow analysis only
 #
 # Environment:
-#   PROVE_ADDRESS_SPACE_KB  hard cap per tool (default 6291456 = 6 GiB)
+#   PROVE_ADDRESS_SPACE_KB  hard cap per tool (default 8388608 = 8 GiB)
 #   PROVE_SAMPLE_SECONDS    sampling interval (default 2)
 #
 # Logs land in proof/logs/ (gitignored).
@@ -27,7 +27,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-CAP_KB="${PROVE_ADDRESS_SPACE_KB:-6291456}"
+CAP_KB="${PROVE_ADDRESS_SPACE_KB:-8388608}"
 SAMPLE="${PROVE_SAMPLE_SECONDS:-2}"
 
 mkdir -p proof/logs

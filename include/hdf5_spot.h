@@ -86,8 +86,9 @@ int hdf5_read_attr(int handle, const char *obj_path, const char *name,
  * by name bytes). dtype_class is 0 (signed int), 1 (float),
  * 2 (unsigned int); each len must equal its exact product, and values
  * stream from the caller pointer in bounded segments. Empty groups,
- * over-cap links, and metadata above 1 MiB report
- * HDF5_UNSUPPORTED. Existing files are
+ * over-cap links, and buffered header metadata above 1 MiB report
+ * HDF5_UNSUPPORTED; chunked datasets use streamed metadata, so their
+ * chunk count is not charged to that image. Existing files are
  * truncated; partial files may remain on HDF5_IO_ERROR.
  *
  * Zero-initialise the struct (e.g. memset) before filling it: fields
@@ -105,9 +106,9 @@ struct hdf5_dataset_spec {
   /* Chunking property (H5Pset_chunk equivalent). chunk_rank = 0 keeps
    * the dataset contiguous; otherwise chunk_rank must equal rank and
    * chunk_dims holds one chunk size per dimension, each at most its
-   * dimension; edge chunks are partial and padded with zeros. At most
-   * 5,000 chunks per file (shared by all chunked datasets) and at most
-   * 1 MiB per chunk. */
+   * dimension; edge chunks are partial and padded with zeros. Chunk
+   * metadata is streamed, so a dataset may hold up to 100,000,000
+   * chunks; each chunk is at most 1 MiB. */
   int chunk_rank;
   unsigned long long chunk_dims[8];
   /* Filter pipeline (H5Pset_shuffle/H5Pset_deflate equivalent, v0.10.0).

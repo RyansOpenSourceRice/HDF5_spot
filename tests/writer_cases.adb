@@ -591,6 +591,8 @@ package body Writer_Cases is
    AttrRt_Case   : aliased Runner.Test_Case;
    TreeGeom_Case : aliased Runner.Test_Case;
    Tree100_Case  : aliased Runner.Test_Case;
+   StreamPlan_Case : aliased Runner.Test_Case;
+   NodeCodec_Case  : aliased Runner.Test_Case;
 
    procedure Test_Attr_Plan (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -1323,9 +1325,106 @@ package body Writer_Cases is
       Assert (Chunk_Tree_Levels (4_096) = 2, "two levels at 64 leaves");
       Assert (Chunk_Tree_Levels (4_097) = 3, "three levels past 64 leaves");
       Assert (Chunk_Tree_Levels (5_000) = 3, "depth 3 at 5,000");
-      Assert (Chunk_Tree_Bytes (8, 5_000) = 82 * Chunk_Btree_Size (8),
-        "rank-8 depth-3 tree bytes");
+      Assert
+        (Chunk_Tree_Bytes (8, 5_000)
+           = Unsigned_64 (82 * Chunk_Btree_Size (8)),
+         "rank-8 depth-3 tree bytes");
    end Test_Tree_Geometry;
+
+   procedure Test_Stream_Plan (T : in out Case_T) is
+      pragma Unreferenced (T);
+      G : Group_In_Array := [others => (Len => 0, Text => [others => 0])];
+      D : Dataset_In_Array :=
+        [others =>
+           (Path_Len => 0, Path => [others => 0], Rank => 0,
+            Dims => [others => 0], D_Class => 0, D_Flags => 0,
+            D_Size => 0, Data_Len => 0, Chunk_Rank => 0,
+            Chunk_Dims => [others => 0], Chunk_Filter => Filter_None,
+            Chunk_Level => 0)];
+      L : Multi_Layout;
+      E : Error_Kind;
+      Node : constant Natural := Chunk_Btree_Size (1);
+      Name : constant String := "large";
+   begin
+      D (1).Path_Len := 5;
+      for I in 1 .. 5 loop
+         D (1).Path (I) :=
+           Unsigned_8 (Character'Pos (Name (I)));
+      end loop;
+      D (1).Rank := 1;
+      D (1).Dims (1) := 300_000;
+      D (1).D_Class := Class_Fixed_Point;
+      D (1).D_Flags := Order_Signed_LE;
+      D (1).D_Size := 4;
+      D (1).Data_Len := 1_200_000;
+      D (1).Chunk_Rank := 1;
+      D (1).Chunk_Dims (1) := 1;
+
+      Plan_Multi_File_Streamed
+        (0, G, 1, D, 0, No_Attrs, L, E);
+      Assert (E = None, "stream plan ok, got " & E'Image);
+      Assert (L.Datasets (1).Chunk_Count = 300_000,
+        "stream keeps the full chunk count");
+      Assert (L.Datasets (1).Chunk_Tree_Nodes = 4_765,
+        "300,000 chunks = 4,688 + 74 + 2 + root");
+      Assert (Chunk_Tree_Levels (300_000) = 4,
+        "300,000 chunks need four levels");
+      Assert
+        (Chunk_Tree_Bytes (1, 300_000)
+           = Unsigned_64 (4_765 * Node),
+         "300,000-chunk rank-1 tree bytes");
+      Assert (L.Header_End > 0 and then L.Meta_End > L.Header_End,
+        "tree region follows the header image");
+      Assert (L.Payload_Start = L.Meta_End, "payload starts after trees");
+      Assert (L.Datasets (1).Chunk_Tree_Addr = L.Header_End,
+        "tree starts at header end");
+      Assert
+        (L.Datasets (1).Chunk_Btree_Addr
+           = L.Header_End + Unsigned_64 ((4_765 - 1) * Node),
+         "root is the last node");
+      Assert
+        (L.Meta_End = L.Header_End + Unsigned_64 (4_765 * Node),
+         "reserved tree region length");
+      Assert
+        (L.Datasets (1).Data_Addr = 0 and then L.Eof_At = 0,
+         "payload addresses are assigned during the write");
+
+      D (1).Dims (1) := 5_001;
+      D (1).Data_Len := 20_004;
+      Plan_Multi_File_Streamed
+        (0, G, 1, D, 0, No_Attrs, L, E);
+      Assert (E = None, "5,001-chunk stream plan ok");
+      Assert (L.Datasets (1).Chunk_Count = 5_001,
+        "streamed plan accepts past the legacy pool");
+      Assert (L.Datasets (1).Chunk_Tree_Nodes = 82,
+        "5,001 chunks = 79 + 2 + root");
+
+      --  The streamed ceiling needs 64-bit tree arithmetic.
+      D (1).Dims (1) := 100_000_000;
+      D (1).Data_Len := 400_000_000;
+      Plan_Multi_File_Streamed
+        (0, G, 1, D, 0, No_Attrs, L, E);
+      Assert (E = None, "100,000,000-chunk stream plan ok");
+      Assert (L.Datasets (1).Chunk_Count = 100_000_000,
+        "streamed ceiling accepted");
+      Assert (L.Datasets (1).Chunk_Tree_Nodes = 1_587_304,
+        "100M chunks = 1,562,500 + 24,415 + 382 + 6 + root");
+      Assert (Chunk_Tree_Levels (100_000_000) = 5,
+        "100M chunks need five levels");
+      Assert
+        (Chunk_Tree_Bytes (1, 100_000_000)
+           = Unsigned_64 (1_587_304 * Node),
+         "100M-chunk rank-1 tree bytes");
+      Assert
+        (Chunk_Tree_Bytes (1, 100_000_000)
+           > Unsigned_64 (Natural'Last),
+         "tree bytes exceed 32-bit Natural");
+      Assert
+        (L.Datasets (1).Chunk_Btree_Addr
+           = L.Header_End
+             + Unsigned_64 (1_587_304 - 1) * Unsigned_64 (Node),
+         "100M-chunk root address uses 64-bit math");
+   end Test_Stream_Plan;
 
    procedure Test_Chunk_Tree_100 (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -1352,7 +1451,9 @@ package body Writer_Cases is
          Nodes, 4, E);
       Assert (E = None, "tree encodes, got " & E'Image);
       Assert (Nodes = 3, "100 chunks use three nodes");
-      Assert (Last = Chunk_Tree_Bytes (1, 100), "block length");
+      Assert
+        (Unsigned_64 (Last) = Chunk_Tree_Bytes (1, 100),
+         "block length");
 
       Parse_Header (Buf, 4_193, 8, Root, E);
       Assert (E = None, "root parses, got " & E'Image);
@@ -1382,6 +1483,50 @@ package body Writer_Cases is
          Leaf2, Raw, Org, Rsv, E);
       Assert (E = None and then Org (1) = 64, "second leaf starts at 64");
    end Test_Chunk_Tree_100;
+
+   procedure Test_Node_Codec (T : in out Case_T) is
+      pragma Unreferenced (T);
+      Buf : Byte_Buffer
+        (1 .. Buffer_Index (Chunk_Btree_Size (2))) := [others => 0];
+      Entries : Chunk_Node_Entry_Array (1 .. 3) :=
+        [others => (Origin => [others => 0], Stored => 0, Addr => 0)];
+      Term : Chunk_Node_Entry :=
+        (Origin => [others => 0], Stored => 0, Addr => 0);
+      First : Chunk_Node_Entry :=
+        (Origin => [others => 0], Stored => 0, Addr => 0);
+      Got_Term : Chunk_Node_Entry :=
+        (Origin => [others => 0], Stored => 0, Addr => 0);
+      Level : Natural := 99;
+      Used  : Natural := 99;
+      Edge  : Boolean := False;
+      E     : Error_Kind;
+   begin
+      Entries (1) :=
+        (Origin => [1 => 0, 2 => 0, others => 0],
+         Stored => 80, Addr => 4_000);
+      Entries (2) :=
+        (Origin => [1 => 0, 2 => 5, others => 0],
+         Stored => 80, Addr => 4_080);
+      Entries (3) :=
+        (Origin => [1 => 0, 2 => 10, others => 0],
+         Stored => 80, Addr => 4_160);
+      Term :=
+        (Origin => [1 => 0, 2 => 15, others => 0],
+         Stored => 76, Addr => 0);
+      Encode_Chunk_Node
+        (Buf, 2, 0, Entries, Term, True, 0, Unsigned_64'Last, 4, E);
+      Assert (E = None, "node encodes, got " & E'Image);
+      Decode_Chunk_Node_Keys
+        (Buf, 2, Level, Used, First, Got_Term, Edge, E);
+      Assert (E = None, "node decodes, got " & E'Image);
+      Assert (Level = 0 and then Used = 3, "node header round trip");
+      Assert (First.Stored = 80 and then First.Origin (2) = 0,
+        "first key round trip");
+      Assert
+        (Got_Term.Stored = 76 and then Got_Term.Origin (2) = 15
+         and then Edge,
+         "terminator key round trip");
+   end Test_Node_Codec;
 
    procedure Test_Filter_Round_Trip (T : in out Case_T) is
       pragma Unreferenced (T);
@@ -1566,6 +1711,10 @@ package body Writer_Cases is
         Test_Tree_Geometry'Access);
       Runner.Create (Tree100_Case, "chunk tree 100",
         Test_Chunk_Tree_100'Access);
+      Runner.Create (StreamPlan_Case, "stream plan",
+        Test_Stream_Plan'Access);
+      Runner.Create (NodeCodec_Case, "node codec",
+        Test_Node_Codec'Access);
       S.Add_Test (Jenkins_Case'Access);
       S.Add_Test (Sb_Case'Access);
       S.Add_Test (Plan_Case'Access);
@@ -1590,6 +1739,8 @@ package body Writer_Cases is
       S.Add_Test (FiltRt_Case'Access);
       S.Add_Test (TreeGeom_Case'Access);
       S.Add_Test (Tree100_Case'Access);
+      S.Add_Test (StreamPlan_Case'Access);
+      S.Add_Test (NodeCodec_Case'Access);
       return S;
    end Suite;
 
