@@ -5,6 +5,62 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
+### Added
+
+- Streamed chunk metadata. A chunked dataset may hold up to
+  `Max_Stream_Chunks` = 100,000,000 chunks; the writer keeps one
+  64-entry leaf window and at most 64 boundary records per level
+  instead of a whole-file chunk pool or tree image. Nodes are written
+  to their reserved slots bottom-up, and headers are encoded after
+  the payload pass because dataset addresses depend on compressed
+  sizes. Depth 4 is exercised at 300,000 chunks and depth 3 at
+  100,000 filtered chunks.
+- `Writer.Plan_Multi_File_Streamed` reserves header, per-dataset tree,
+  and payload regions without stored sizes. `Multi_Layout` gains
+  `Header_End` and `Payload_Start`; `Chunk_Tree_Levels/Nodes` accept
+  the streamed ceiling and `Chunk_Tree_Bytes` returns `Unsigned_64`.
+- Per-node codec: `Chunk_Node_Entry`, `Encode_Chunk_Node`, and
+  `Decode_Chunk_Node_Keys`. The streamed encoder is SPARK-On.
+- `examples/write_unbounded` (300,000-chunk depth-4 tree, 100,000
+  filtered chunks, partial-edge grid) and `tests/e2e_c_chunk_large`
+  (6,000 chunks through the C API).
+- E2E/compat checks for the large streamed writer against h5py,
+  h5dump, h5ls, and our reader.
+
+### Changed
+
+- `Groups.Create_Multi_File` routes any chunked request through the
+  streamed writer. The legacy `Plan_Multi_File`/`Encode_Chunk_Tree`
+  path remains for the bounded planner and its tests.
+- Filtered chunks are compressed once in the streamed path (the
+  legacy path still measures and writes).
+- The 1 MiB `Max_Write_Meta` now bounds the buffered header image
+  only; chunk-tree regions are written in place outside it.
+- The C ABI is unchanged; the existing `hdf5_dataset_spec` chunk
+  fields accept counts past 5,000.
+- `scripts/prove.sh` defaults to an 8 GiB per-tool address-space cap;
+  the full project outgrew the previous 6 GiB virtual cap while peak
+  RSS stayed near 2.5 GiB.
+
+### Verification
+
+- AUnit 107/107; E2E oracle 158/158; differential compat 108/108.
+- Proof: flow 604 checks, Silver 3,815 checks, zero unproved,
+  project-scoped peak engine RSS 2,523 MiB under the 8 GiB per-tool
+  address-space cap.
+
+### Out of scope
+
+- Dense/fractal-heap writes, filtered-heap writes, and SOHM heap
+  references move to v0.19.0.
+- More than 8 datasets, more than 8 links per group, and group-count
+  growth (multi-SNOD group B-trees) remain later milestones.
+- Continuation-block emission for headers and true per-chunk
+  streaming (a chunk is still gathered into a bounded 1 MiB buffer)
+  remain later milestones.
+
 ## [0.17.0] - 2026-12-12
 
 ### Added

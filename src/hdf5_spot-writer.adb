@@ -615,37 +615,233 @@ package body Hdf5_Spot.Writer is
    is
       Two_K : constant Natural := 2 * Chunk_Btree_K;
    begin
+      --  64^0 .. 64^5: 1, 64, 4,096, 262,144, 16,777,216, and
+      --  1,073,741,824. Count is capped at 100,000,000, so five
+      --  levels cover every accepted tree.
       if Count <= Two_K then
          return 1;
       elsif Count <= Two_K * Two_K then
          return 2;
-      else
+      elsif Count <= Two_K * Two_K * Two_K then
          return 3;
+      elsif Count <= Two_K * Two_K * Two_K * Two_K then
+         return 4;
+      else
+         return 5;
       end if;
    end Chunk_Tree_Levels;
 
    function Chunk_Tree_Nodes (Count : Natural) return Natural
    is
-      Two_K  : constant Natural := 2 * Chunk_Btree_K;
-      Leaves : constant Natural := (Count + Two_K - 1) / Two_K;
+      Two_K : constant Natural := 2 * Chunk_Btree_K;
+      L0    : constant Natural := (Count + Two_K - 1) / Two_K;
+      L1    : constant Natural := (L0 + Two_K - 1) / Two_K;
+      L2    : constant Natural := (L1 + Two_K - 1) / Two_K;
+      L3    : constant Natural := (L2 + Two_K - 1) / Two_K;
+      Levels : constant Natural := Chunk_Tree_Levels (Count);
    begin
-      pragma Assert (Leaves <= 79);
-      if Count <= Two_K then
-         return 1;
-      elsif Count <= Two_K * Two_K then
-         return Leaves + 1;
-      else
-         return Leaves + 3;
-      end if;
+      case Levels is
+         when 1 => return 1;
+         when 2 => return L0 + 1;
+         when 3 => return L0 + L1 + 1;
+         when 4 => return L0 + L1 + L2 + 1;
+         when others => return L0 + L1 + L2 + L3 + 1;
+      end case;
    end Chunk_Tree_Nodes;
 
-   function Chunk_Tree_Bytes (Rank : Natural; Count : Natural) return Natural
+   function Chunk_Tree_Bytes
+     (Rank : Natural; Count : Natural) return Unsigned_64
    is
-      Nodes : constant Natural := Chunk_Tree_Nodes (Count);
-      Node  : constant Natural := Chunk_Btree_Size (Rank);
+      Nodes : constant Unsigned_64 :=
+        Unsigned_64 (Chunk_Tree_Nodes (Count));
+      Node  : constant Unsigned_64 :=
+        Unsigned_64 (Chunk_Btree_Size (Rank));
    begin
+      pragma Assert (Chunk_Tree_Nodes (Count) >= 1);
       return Nodes * Node;
    end Chunk_Tree_Bytes;
+
+   procedure Encode_Chunk_Node
+     (Buf       : in out Byte_Buffer;
+      Rank      : Natural;
+      Level     : Natural;
+      Entries   : Chunk_Node_Entry_Array;
+      Term      : Chunk_Node_Entry;
+      Term_Edge : Boolean;
+      Left      : File_Offset;
+      Right     : File_Offset;
+      Elem_Size : Natural;
+      Error     : out Error_Kind)
+   is
+      Two_K    : constant Natural := 2 * Chunk_Btree_K;
+      Node_Sz  : constant Natural := Chunk_Btree_Size (Rank);
+      Key_Sz   : constant Natural := 8 + (Rank + 1) * 8;
+      Entry_Sz : constant Natural := Key_Sz + 8;
+      Used     : constant Natural := Entries'Length;
+
+      procedure Put_Key
+        (Pos    : Natural;
+         S      : Natural;
+         Origin : Dim_Array;
+         Edge   : Boolean)
+      with
+        Pre => Rank in 1 .. Max_Dims
+          and then Buf'First = 1
+          and then Pos >= 1
+          and then Pos <= Node_Sz - Key_Sz + 1
+          and then Node_Sz <= Buf'Last
+      is
+      begin
+         Put_U32_LE (Buf, Buffer_Index (Pos), Unsigned_32 (S));
+         Put_U32_LE (Buf, Buffer_Index (Pos + 4), 0);
+         for D in 1 .. Rank loop
+            pragma Loop_Invariant (D <= Rank);
+            pragma Loop_Invariant (D <= Max_Dims);
+            pragma Loop_Invariant
+              (Pos + 8 + (D - 1) * 8 + 7 <= Node_Sz);
+            Put_U64_LE
+              (Buf, Buffer_Index (Pos + 8 + (D - 1) * 8), Origin (D));
+         end loop;
+         Put_U64_LE
+           (Buf, Buffer_Index (Pos + 8 + Rank * 8),
+            (if Edge then Unsigned_64 (Elem_Size) else 0));
+      end Put_Key;
+
+      Last_Pos : Natural;
+      Pos : Natural;
+   begin
+      Error := Bad_Layout;
+      if Rank not in 1 .. Max_Dims
+        or else Used not in 1 .. Two_K
+        or else Elem_Size not in 1 | 2 | 4 | 8
+        or else Buf'Length /= Node_Sz
+      then
+         return;
+      end if;
+      pragma Assert (Buf'Last = Node_Sz);
+      --  Entries plus the trailing key must fit the node exactly as
+      --  Chunk_Btree_Size defines it.
+      if Used > (Node_Sz - 24 - Key_Sz) / Entry_Sz then
+         return;
+      end if;
+      pragma Assert
+        (Used * Entry_Sz <= Node_Sz - 24 - Key_Sz);
+      Last_Pos := 25 + Used * Entry_Sz;
+      pragma Assert (Last_Pos + Key_Sz - 1 <= Node_Sz);
+
+      for B in 1 .. Node_Sz loop
+         pragma Loop_Invariant (B <= Node_Sz);
+         Buf (Buffer_Index (B)) := 0;
+      end loop;
+      Buf (1) := 16#54#;
+      Buf (2) := 16#52#;
+      Buf (3) := 16#45#;
+      Buf (4) := 16#45#;
+      Buf (5) := 1;
+      Buf (6) := Unsigned_8 (Level);
+      Put_U16_LE (Buf, 7, Unsigned_16 (Used));
+      Put_U64_LE (Buf, 9, Unsigned_64 (Left));
+      Put_U64_LE (Buf, 17, Unsigned_64 (Right));
+
+      Pos := 25;
+      for E in 1 .. Used loop
+         pragma Loop_Invariant (Pos >= 25);
+         pragma Loop_Invariant (Pos <= Last_Pos);
+         pragma Loop_Variant (Decreases => Used - E + 1);
+         if Pos + Entry_Sz > Last_Pos then
+            Error := Bad_Layout;
+            return;
+         end if;
+         pragma Assert (Pos + Entry_Sz <= Last_Pos);
+         Put_Key (Pos, Entries (E).Stored, Entries (E).Origin, False);
+         pragma Assert (Pos + Entry_Sz <= Node_Sz);
+         Put_U64_LE
+           (Buf, Buffer_Index (Pos + Key_Sz),
+            Unsigned_64 (Entries (E).Addr));
+         Pos := Pos + Entry_Sz;
+      end loop;
+      Pos := Last_Pos;
+      pragma Assert (Pos <= Node_Sz - Key_Sz + 1);
+      pragma Assert (Pos <= Node_Sz - Key_Sz + 1);
+      Put_Key (Pos, Term.Stored, Term.Origin, Term_Edge);
+      Error := None;
+   end Encode_Chunk_Node;
+
+   procedure Decode_Chunk_Node_Keys
+     (Buf       : Byte_Buffer;
+      Rank      : Natural;
+      Level     : out Natural;
+      Used      : out Natural;
+      First     : out Chunk_Node_Entry;
+      Term      : out Chunk_Node_Entry;
+      Term_Edge : out Boolean;
+      Error     : out Error_Kind)
+   is
+      Node_Sz  : constant Natural := Chunk_Btree_Size (Rank);
+      Key_Sz   : constant Natural := 8 + (Rank + 1) * 8;
+      Entry_Sz : constant Natural := Key_Sz + 8;
+      Pos      : Natural;
+      Raw      : Unsigned_32;
+   begin
+      Error := Bad_Layout;
+      Level := 0;
+      Used := 0;
+      First := (Origin => [others => 0], Stored => 0, Addr => 0);
+      Term := (Origin => [others => 0], Stored => 0, Addr => 0);
+      Term_Edge := False;
+      if Rank not in 1 .. Max_Dims
+        or else Buf'Length /= Node_Sz
+        or else Buf (1) /= 16#54#
+        or else Buf (2) /= 16#52#
+        or else Buf (3) /= 16#45#
+        or else Buf (4) /= 16#45#
+        or else Buf (5) /= 1
+      then
+         return;
+      end if;
+      pragma Assert (Buf'Last = Node_Sz);
+      Level := Natural (Buf (6));
+      Used := Natural (Get_U16_LE (Buf, 7));
+      if Used not in 1 .. 2 * Chunk_Btree_K then
+         return;
+      end if;
+      if Used > (Node_Sz - 24 - Key_Sz) / Entry_Sz then
+         return;
+      end if;
+      pragma Assert
+        (Used * Entry_Sz <= Node_Sz - 24 - Key_Sz);
+      Pos := 25;
+      pragma Assert (Pos + Key_Sz - 1 <= Node_Sz);
+      Raw := Get_U32_LE (Buf, Buffer_Index (Pos));
+      if Raw > Unsigned_32 (Natural'Last) then
+         return;
+      end if;
+      First.Stored := Natural (Raw);
+      for D in 1 .. Rank loop
+         pragma Loop_Invariant (D <= Rank);
+         pragma Loop_Invariant
+           (Pos + 8 + (D - 1) * 8 + 7 <= Node_Sz);
+         First.Origin (D) :=
+           Get_U64_LE (Buf, Buffer_Index (Pos + 8 + (D - 1) * 8));
+      end loop;
+      Pos := 25 + Used * Entry_Sz;
+      pragma Assert (Pos + Key_Sz - 1 <= Node_Sz);
+      Raw := Get_U32_LE (Buf, Buffer_Index (Pos));
+      if Raw > Unsigned_32 (Natural'Last) then
+         return;
+      end if;
+      Term.Stored := Natural (Raw);
+      for D in 1 .. Rank loop
+         pragma Loop_Invariant (D <= Rank);
+         pragma Loop_Invariant
+           (Pos + 8 + (D - 1) * 8 + 7 <= Node_Sz);
+         Term.Origin (D) :=
+           Get_U64_LE (Buf, Buffer_Index (Pos + 8 + (D - 1) * 8));
+      end loop;
+      Term_Edge :=
+        Get_U64_LE (Buf, Buffer_Index (Pos + 8 + Rank * 8)) /= 0;
+      Error := None;
+   end Decode_Chunk_Node_Keys;
 
    --  Encode one v1 chunk B-tree block. Leaves are packed full; each
    --  internal node duplicates the first key of its children and
@@ -1665,7 +1861,7 @@ package body Hdf5_Spot.Writer is
      array (1 .. Max_Write_Groups) of Seg_Length;
    type Node_Size_Array is
      array (1 .. Max_Write_Datasets) of Node_Size;
-   subtype Chunk_Count is Natural range 0 .. Max_Write_Chunks;
+   subtype Chunk_Count is Natural range 0 .. Max_Stream_Chunks;
    subtype Chunk_Length is Natural range 0 .. Max_Read_Chunk;
    type Chunk_Count_Array is
      array (1 .. Max_Write_Datasets) of Chunk_Count;
@@ -1731,7 +1927,8 @@ package body Hdf5_Spot.Writer is
       N_Datasets  : Natural;
       Datasets    : Dataset_In_Array;
       Ok          : out Boolean;
-      Error       : out Error_Kind)
+      Error       : out Error_Kind;
+      Max_Chunks  : Natural := Max_Write_Chunks)
    with
      Pre => N_Groups <= Max_Write_Groups
        and then N_Datasets <= Max_Write_Datasets;
@@ -1742,7 +1939,8 @@ package body Hdf5_Spot.Writer is
       N_Datasets  : Natural;
       Datasets    : Dataset_In_Array;
       Ok          : out Boolean;
-      Error       : out Error_Kind)
+      Error       : out Error_Kind;
+      Max_Chunks  : Natural := Max_Write_Chunks)
    is
    begin
       Ok := False;
@@ -1878,12 +2076,12 @@ package body Hdf5_Spot.Writer is
                         G : constant Unsigned_64 := (DM + CD - 1) / CD;
                      begin
                         if G = 0
-                          or else G > Unsigned_64 (Max_Write_Chunks)
+                          or else G > Unsigned_64 (Max_Chunks)
                         then
                            Error := Unsupported;
                            return;
                         end if;
-                        if NC > Unsigned_64 (Max_Write_Chunks) / G then
+                        if NC > Unsigned_64 (Max_Chunks) / G then
                            Error := Unsupported;
                            return;
                         end if;
@@ -2387,12 +2585,14 @@ package body Hdf5_Spot.Writer is
    procedure Size_Multi_Objects
      (S     : in out Multi_Plan_State;
       Ok    : out Boolean;
-      Error : out Error_Kind);
+      Error : out Error_Kind;
+      Max_Chunks : Natural := Max_Write_Chunks);
 
    procedure Size_Multi_Objects
      (S     : in out Multi_Plan_State;
       Ok    : out Boolean;
-      Error : out Error_Kind)
+      Error : out Error_Kind;
+      Max_Chunks : Natural := Max_Write_Chunks)
    is
    begin
       Ok := False;
@@ -2470,7 +2670,7 @@ package body Hdf5_Spot.Writer is
                              (DM + CD - 1) / CD;
                         begin
                            if G = 0
-                             or else NC > Unsigned_64 (Max_Write_Chunks) / G
+                             or else NC > Unsigned_64 (Max_Chunks) / G
                            then
                               Error := Unsupported;
                               return;
@@ -2491,7 +2691,7 @@ package body Hdf5_Spot.Writer is
                   begin
                      if CB = 0
                        or else CB > Unsigned_64 (Max_Read_Chunk)
-                       or else NC not in 1 .. Unsigned_64 (Max_Write_Chunks)
+                       or else NC not in 1 .. Unsigned_64 (Max_Chunks)
                      then
                         Error := Unsupported;
                         return;
@@ -2773,20 +2973,27 @@ package body Hdf5_Spot.Writer is
                Nodes : constant Natural := Chunk_Tree_Nodes (S.ChunkN (D));
                Node  : constant Natural :=
                  Chunk_Btree_Size (S.DTab (D).Rank);
-               Bytes : constant Natural := Nodes * Node;
             begin
-               if Nodes not in 1 .. Max_Write_Tree_Nodes
-                 or else Bytes > Max_Write_Meta
-                 or else Cur > Unsigned_64'Last - Unsigned_64 (Bytes)
-               then
+               if Nodes not in 1 .. Max_Write_Tree_Nodes then
                   Error := Bad_Offset;
                   return;
                end if;
-               S.Layout.Datasets (D).Chunk_Tree_Addr := Cur;
-               S.Layout.Datasets (D).Chunk_Tree_Nodes := Nodes;
-               S.Layout.Datasets (D).Chunk_Btree_Addr :=
-                 Cur + Unsigned_64 ((Nodes - 1) * Node);
-               Cur := Cur + Unsigned_64 (Bytes);
+               declare
+                  Bytes : constant Unsigned_64 :=
+                    Unsigned_64 (Nodes) * Unsigned_64 (Node);
+               begin
+                  if Bytes > Unsigned_64 (Max_Write_Meta)
+                    or else Cur > Unsigned_64'Last - Bytes
+                  then
+                     Error := Bad_Offset;
+                     return;
+                  end if;
+                  S.Layout.Datasets (D).Chunk_Tree_Addr := Cur;
+                  S.Layout.Datasets (D).Chunk_Tree_Nodes := Nodes;
+                  S.Layout.Datasets (D).Chunk_Btree_Addr :=
+                    Cur + Unsigned_64 (Nodes - 1) * Unsigned_64 (Node);
+                  Cur := Cur + Bytes;
+               end;
             end;
          end if;
       end loop;
@@ -2994,7 +3201,9 @@ package body Hdf5_Spot.Writer is
             Chunk_Stored => [others => 0],
             Chunk_Addr => [others => 0],
             Eof_At     => 0,
-            Meta_End   => 0));
+            Meta_End   => 0,
+            Header_End => 0,
+            Payload_Start => 0));
       Ok : Boolean;
    begin
       Error := Bad_Layout;
@@ -3069,6 +3278,282 @@ package body Hdf5_Spot.Writer is
       Error := None;
    end Plan_Multi_File;
 
+
+   --  Streamed address pass: identical group/header layout, then one
+   --  reserved chunk-tree region per chunked dataset. Payload
+   --  addresses are left zero because the write pass assigns them as
+   --  chunks are emitted; Header_End is the buffered image, Meta_End
+   --  and Payload_Start are the first payload byte.
+   procedure Assign_Multi_Addresses_Streamed
+     (S     : in out Multi_Plan_State;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      Cur : Unsigned_64 := 48;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for G in 1 .. S.NG loop
+         S.Layout.Groups (G).Header_Addr := Cur;
+         if Cur > Unsigned_64'Last - Unsigned_64 (S.GrpHdrN (G)) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (S.GrpHdrN (G));
+         S.Layout.Groups (G).Btree_Addr := Cur;
+         if Cur > Unsigned_64'Last - Unsigned_64 (Btree_1_Size) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (Btree_1_Size);
+         S.Layout.Groups (G).Snod_Addr := Cur;
+         if Cur > Unsigned_64'Last - Unsigned_64 (Snod_1_Size) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (Snod_1_Size);
+         S.Layout.Groups (G).Heap_Addr := Cur;
+         if Cur > Unsigned_64'Last - 32 then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + 32;
+         S.Layout.Groups (G).Heap_Seg := Cur;
+         S.Layout.Groups (G).Heap_Seg_Len := S.SegL (G);
+         if Cur > Unsigned_64'Last - Unsigned_64 (S.SegL (G)) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (S.SegL (G));
+         S.Layout.Groups (G).N_Links := S.Cnt (G);
+         S.Layout.Groups (G).N_Attrs := S.AGCount (G);
+         S.Layout.Groups (G).Attr_Idx := S.AGIdx (G);
+      end loop;
+      for D in 1 .. S.Num_D loop
+         S.Layout.Datasets (D).Path_Len := S.DTab (D).Path_Len;
+         S.Layout.Datasets (D).Path := S.DTab (D).Path;
+         S.Layout.Datasets (D).Rank := S.DTab (D).Rank;
+         S.Layout.Datasets (D).Dims := S.DTab (D).Dims;
+         S.Layout.Datasets (D).Header_Addr := Cur;
+         S.Layout.Datasets (D).Header_Size := S.HdrN (D);
+         if Cur > Unsigned_64'Last - Unsigned_64 (S.HdrN (D)) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (S.HdrN (D));
+         S.Layout.Datasets (D).Data_Size := S.DTab (D).Data_Len;
+         S.Layout.Datasets (D).Is_Chunked := S.DTab (D).Chunk_Rank /= 0;
+         S.Layout.Datasets (D).Chunk_Rank := S.DTab (D).Chunk_Rank;
+         S.Layout.Datasets (D).Chunk_Dims := S.DTab (D).Chunk_Dims;
+         S.Layout.Datasets (D).Chunk_Count := S.ChunkN (D);
+         S.Layout.Datasets (D).Chunk_First := 0;
+         S.Layout.Datasets (D).Chunk_Bytes := S.ChunkB (D);
+         S.Layout.Datasets (D).Chunk_Filter := S.DTab (D).Chunk_Filter;
+         S.Layout.Datasets (D).Chunk_Level := S.DTab (D).Chunk_Level;
+         S.Layout.Datasets (D).Elem_Size := S.DTab (D).D_Size;
+         S.Layout.Datasets (D).Chunk_Tree_Addr := 0;
+         S.Layout.Datasets (D).Chunk_Tree_Nodes := 0;
+         S.Layout.Datasets (D).Chunk_Btree_Addr := 0;
+         S.Layout.Datasets (D).N_Attrs := S.ADCount (D);
+         S.Layout.Datasets (D).Attr_Idx := S.ADIdx (D);
+      end loop;
+
+      S.Layout.Header_End := Cur;
+      if S.Layout.Header_End > Unsigned_64 (Max_Write_Meta) then
+         Error := Unsupported;
+         return;
+      end if;
+
+      --  Reserve every chunk tree between the headers and the
+      --  payloads. The node count is derived from the chunk count,
+      --  so no whole-tree buffer is needed.
+      for D in 1 .. S.Num_D loop
+         if S.DTab (D).Chunk_Rank /= 0 then
+            if S.DTab (D).Rank not in 1 .. Max_Dims
+              or else S.ChunkN (D) not in 1 .. Max_Stream_Chunks
+            then
+               Error := Bad_Layout;
+               return;
+            end if;
+            declare
+               Nodes : constant Natural := Chunk_Tree_Nodes (S.ChunkN (D));
+               Node  : constant Natural :=
+                 Chunk_Btree_Size (S.DTab (D).Rank);
+            begin
+               --  The largest accepted tree is 1,587,304 nodes; keeping
+               --  that explicit makes the 64-bit product obligation
+               --  immediate.
+               if Nodes > 1_587_304 then
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               declare
+                  Bytes : constant Unsigned_64 :=
+                    Unsigned_64 (Nodes) * Unsigned_64 (Node);
+               begin
+               if Cur > Unsigned_64'Last - Bytes then
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               S.Layout.Datasets (D).Chunk_Tree_Addr := Cur;
+               S.Layout.Datasets (D).Chunk_Tree_Nodes := Nodes;
+               S.Layout.Datasets (D).Chunk_Btree_Addr :=
+                 Cur + Unsigned_64 (Nodes - 1) * Unsigned_64 (Node);
+               Cur := Cur + Bytes;
+               end;
+            end;
+         end if;
+      end loop;
+
+      S.Layout.Meta_End := Cur;
+      S.Layout.Payload_Start := Cur;
+      S.Layout.Eof_At := 0;
+      S.Layout.N_Groups := S.NG;
+      S.Layout.N_Datasets := S.Num_D;
+      Ok := True;
+      Error := None;
+   end Assign_Multi_Addresses_Streamed;
+
+   procedure Plan_Multi_File_Streamed
+     (N_Groups    : Natural;
+      Group_Paths : Group_In_Array;
+      N_Datasets  : Natural;
+      Datasets    : Dataset_In_Array;
+      N_Attrs     : Natural;
+      Attrs       : Attr_In_Array;
+      Layout      : out Multi_Layout;
+      Error       : out Error_Kind)
+   is
+      S  : Multi_Plan_State :=
+        (GTab   => [others => (Len => 0, Text => [others => 0])],
+         NG     => 1,
+         DTab   => [others =>
+                      (Path_Len => 0, Path => [others => 0], Rank => 0,
+                       Dims => [others => 0], D_Class => 0, D_Flags => 0,
+                       D_Size => 0, Data_Len => 0,
+                       Chunk_Rank => 0, Chunk_Dims => [others => 0],
+                       Chunk_Filter => Filter_None,
+                       Chunk_Level => 0, Chunk_First => 0)],
+         Num_D  => 0,
+         Cnt    => [others => 0],
+         CNam   => [others => [others => [others => 0]]],
+         CNamL  => [others => [others => 0]],
+         CIsG   => [others => [others => False]],
+         CIdx   => [others => [others => 0]],
+         SegL   => [others => 0],
+         HdrN   => [others => 0],
+         ChunkN => [others => 0],
+         ChunkB => [others => 0],
+         Store  => [others => 0],
+         GrpHdrN => [others => 0],
+         AGIdx  => [others => [others => 0]],
+         AGCount => [others => 0],
+         ADIdx  => [others => [others => 0]],
+         ADCount => [others => 0],
+         Layout =>
+           (N_Groups   => 0,
+            Groups     => [others =>
+                             (Header_Addr => 0, Btree_Addr => 0,
+                              Snod_Addr => 0, Heap_Addr => 0,
+                              Heap_Seg => 0, Heap_Seg_Len => 0,
+                              N_Links => 0,
+                              Links => [others =>
+                                          (Name_Len => 0,
+                                           Name => [others => 0],
+                                           Heap_Off => 0,
+                                           Child_Addr => 0,
+                                           Is_Group => False,
+                                           Child_Btree => 0,
+                                           Child_Heap => 0)],
+                              N_Attrs => 0,
+                              Attr_Idx => [others => 0])],
+            N_Datasets => 0,
+            Datasets   => [others =>
+                             (Path_Len => 0, Path => [others => 0],
+                              Header_Addr => 0, Header_Size => 0,
+                              Data_Addr => 0, Data_Size => 0,
+                              Rank => 0, Dims => [others => 0],
+                              Is_Chunked => False, Chunk_Rank => 0,
+                              Chunk_Dims => [others => 0],
+                              Chunk_Count => 0, Chunk_First => 0,
+                              Chunk_Bytes => 0,
+                              Chunk_Filter => Filter_None,
+                              Chunk_Level => 0,
+                              Elem_Size => 0,
+                              Chunk_Tree_Addr => 0,
+                              Chunk_Tree_Nodes => 0,
+                              Chunk_Btree_Addr => 0,
+                              N_Attrs => 0, Attr_Idx => [others => 0])],
+            Chunk_Stored => [others => 0],
+            Chunk_Addr => [others => 0],
+            Eof_At     => 0,
+            Meta_End   => 0,
+            Header_End => 0,
+            Payload_Start => 0));
+      Ok : Boolean;
+   begin
+      Error := Bad_Layout;
+      if N_Groups > Max_Write_Groups
+        or else N_Datasets > Max_Write_Datasets
+        or else N_Attrs > Max_Write_Attrs
+      then
+         Layout := S.Layout;
+         Error := Unsupported;
+         return;
+      end if;
+      if N_Groups = 0 and then N_Datasets = 0 then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Validate_Multi_Inputs
+        (N_Groups, Group_Paths, N_Datasets, Datasets, Ok, Error,
+         Max_Chunks => Max_Stream_Chunks);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Build_Multi_Tables
+        (N_Groups, Group_Paths, N_Datasets, Datasets, S, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Sort_Multi_Tables (S);
+
+      Build_Multi_Children (S, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Size_Multi_Objects (S, Ok, Error, Max_Chunks => Max_Stream_Chunks);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Place_Multi_Attrs (S, N_Attrs, Attrs, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Assign_Multi_Addresses_Streamed (S, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Fill_Multi_Links (S, Ok, Error);
+      Layout := S.Layout;
+      if not Ok then
+         return;
+      end if;
+      Error := None;
+   end Plan_Multi_File_Streamed;
 
    procedure Encode_Snod_N
      (Buf      : in out Byte_Buffer;

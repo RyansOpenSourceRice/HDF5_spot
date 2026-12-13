@@ -2507,36 +2507,29 @@ package body Hdf5_Spot.Groups is
       Error := None;
    end Read_Attribute;
 
-   --  One chunked value: gather each chunk row-major from the
-   --  caller's buffer (rows are contiguous in the last dimension),
-   --  optionally apply the filter pipeline, and either measure the
-   --  stored size (To_File = False) or write it at the planned
-   --  address (To_File = True). Tmp holds the logical chunk (1 MiB
-   --  cap); Filt holds the stored form (Max_Stored_Chunk).
-   procedure Chunk_Value
-     (H           : Handle;
-      Src         : System.Address;
+   --  Gather one chunk at Origin (row-major chunk grid), zero-fill
+   --  the out-of-edge region, and apply the filter pipeline. Tmp
+   --  holds the logical chunk (1 MiB cap); Filt holds the stored
+   --  form (Max_Stored_Chunk). Stored is the post-filter size.
+   procedure Gather_Chunk
+     (Src         : System.Address;
       Rank        : Natural;
       Dims        : Dataset.Dim_Array;
       Chunk_Dims  : Dataset.Dim_Array;
       Elem_Size   : Natural;
-      Chunk_Count : Natural;
+      Origin      : Dataset.Dim_Array;
       Chunk_Bytes : Natural;
       Filter      : Hdf5_Spot.Writer.Filter_Kind;
       Level       : Natural;
-      Stored      : out Hdf5_Spot.Writer.Chunk_Size_Array;
-      Addrs       : Hdf5_Spot.Writer.Chunk_Offset_Array;
-      First       : Natural;
-      To_File     : Boolean;
       Tmp         : in out Byte_Buffer;
       Filt        : in out Byte_Buffer;
+      Stored      : out Natural;
       Error       : out Error_Kind)
    is
       use Hdf5_Spot.Writer;
       use System.Storage_Elements;
-      Stride : Dataset.Dim_Array := [others => 1];
-      Origin : Dataset.Dim_Array := [others => 0];
-      Pos    : Dataset.Dim_Array := [others => 0];
+      Stride  : Dataset.Dim_Array := [others => 1];
+      Pos     : Dataset.Dim_Array := [others => 0];
       Row_Len : Natural;
       Rows    : Natural;
       Off     : Unsigned_64;
@@ -2544,12 +2537,10 @@ package body Hdf5_Spot.Groups is
       E2      : Error_Kind;
       St      : Natural;
    begin
+      Stored := 0;
       Error := Bad_Layout;
       if Rank not in 1 .. Dataset.Max_Dims
         or else Elem_Size not in 1 | 2 | 4 | 8
-        or else Chunk_Count not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
-        or else First not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
-        or else First + Chunk_Count - 1 > Hdf5_Spot.Writer.Max_Write_Chunks
         or else Chunk_Bytes not in 1 .. Max_Read_Chunk
         or else Chunk_Bytes > Tmp'Length
       then
@@ -2578,87 +2569,144 @@ package body Hdf5_Spot.Groups is
          Stride (D) := Stride (D + 1) * Dims (D + 1);
       end loop;
 
-      for C in 0 .. Chunk_Count - 1 loop
-         --  Start from the fill value so an edge chunk's out-of-range
-         --  region is zero; only valid elements are gathered.
-         for B in 1 .. Chunk_Bytes loop
-            Tmp (Buffer_Index (B)) := 0;
-         end loop;
-         Pos := [others => 0];
-         for R in 0 .. Rows - 1 loop
-            declare
-               Valid : Boolean := Origin (Rank) < Dims (Rank);
-               Last_Valid : Natural;
-               Valid_Bytes : Natural;
-            begin
-               for D in 1 .. Rank - 1 loop
-                  if Origin (D) + Pos (D) >= Dims (D) then
-                     Valid := False;
-                  end if;
-               end loop;
-               if Valid then
-                  Last_Valid := Natural
-                    (Unsigned_64'Min
-                       (Chunk_Dims (Rank),
-                        Dims (Rank) - Origin (Rank)));
-                  Valid_Bytes := Last_Valid * Elem_Size;
-                  Off := Origin (Rank);
-                  for D in 1 .. Rank - 1 loop
-                     Off := Off + (Origin (D) + Pos (D)) * Stride (D);
-                  end loop;
-                  if Off > Unsigned_64'Last / Unsigned_64 (Elem_Size) then
-                     Error := Bad_Offset;
-                     return;
-                  end if;
-                  Base := Off * Unsigned_64 (Elem_Size);
-                  if Base > Unsigned_64'Last
-                    - Unsigned_64 (Natural (R) * Row_Len)
-                    - Unsigned_64 (Valid_Bytes)
-                  then
-                     Error := Bad_Offset;
-                     return;
-                  end if;
-                  for B in 0 .. Valid_Bytes - 1 loop
-                     Tmp (Buffer_Index (Natural (R) * Row_Len + B + 1)) :=
-                       U8_Overlay.To_Pointer
-                         (Src + Storage_Offset
-                            (Base + Unsigned_64 (B))).all;
-                  end loop;
+      --  Start from the fill value so an edge chunk's out-of-range
+      --  region is zero; only valid elements are gathered.
+      for B in 1 .. Chunk_Bytes loop
+         Tmp (Buffer_Index (B)) := 0;
+      end loop;
+      Pos := [others => 0];
+      for R in 0 .. Rows - 1 loop
+         declare
+            Valid : Boolean := Origin (Rank) < Dims (Rank);
+            Last_Valid : Natural;
+            Valid_Bytes : Natural;
+         begin
+            for D in 1 .. Rank - 1 loop
+               if Origin (D) + Pos (D) >= Dims (D) then
+                  Valid := False;
                end if;
-            end;
-            --  Next row: last non-final dimension increments fastest.
-            declare
-               D : Natural := Rank - 1;
-            begin
-               while D >= 1 loop
-                  Pos (D) := Pos (D) + 1;
-                  if Pos (D) < Chunk_Dims (D) then
-                     exit;
-                  end if;
-                  Pos (D) := 0;
-                  D := D - 1;
+            end loop;
+            if Valid then
+               Last_Valid := Natural
+                 (Unsigned_64'Min
+                    (Chunk_Dims (Rank),
+                     Dims (Rank) - Origin (Rank)));
+               Valid_Bytes := Last_Valid * Elem_Size;
+               Off := Origin (Rank);
+               for D in 1 .. Rank - 1 loop
+                  Off := Off + (Origin (D) + Pos (D)) * Stride (D);
                end loop;
-            end;
-         end loop;
+               if Off > Unsigned_64'Last / Unsigned_64 (Elem_Size) then
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               Base := Off * Unsigned_64 (Elem_Size);
+               if Base > Unsigned_64'Last
+                 - Unsigned_64 (Natural (R) * Row_Len)
+                 - Unsigned_64 (Valid_Bytes)
+               then
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               for B in 0 .. Valid_Bytes - 1 loop
+                  Tmp (Buffer_Index (Natural (R) * Row_Len + B + 1)) :=
+                    U8_Overlay.To_Pointer
+                      (Src + Storage_Offset
+                         (Base + Unsigned_64 (B))).all;
+               end loop;
+            end if;
+         end;
+         --  Next row: last non-final dimension increments fastest.
+         declare
+            D : Natural := Rank - 1;
+         begin
+            while D >= 1 loop
+               Pos (D) := Pos (D) + 1;
+               if Pos (D) < Chunk_Dims (D) then
+                  exit;
+               end if;
+               Pos (D) := 0;
+               D := D - 1;
+            end loop;
+         end;
+      end loop;
 
-         if Filter = Hdf5_Spot.Writer.Filter_None then
-            St := Chunk_Bytes;
-         else
-            Hdf5_Spot.Filters.Compress_Chunk
-              (Tmp, Chunk_Bytes, Filt, St,
-               Filter = Hdf5_Spot.Writer.Filter_Shuffle
-                 or else Filter = Hdf5_Spot.Writer.Filter_Shuffle_Deflate,
-               Filter = Hdf5_Spot.Writer.Filter_Deflate
-                 or else Filter = Hdf5_Spot.Writer.Filter_Shuffle_Deflate,
-               Elem_Size, Level, E2);
-            if E2 /= None then
-               Error := E2;
-               return;
-            end if;
-            if St = 0 or else St > Max_Stored_Chunk then
-               Error := Bad_Layout;
-               return;
-            end if;
+      if Filter = Hdf5_Spot.Writer.Filter_None then
+         St := Chunk_Bytes;
+      else
+         Hdf5_Spot.Filters.Compress_Chunk
+           (Tmp, Chunk_Bytes, Filt, St,
+            Filter = Hdf5_Spot.Writer.Filter_Shuffle
+              or else Filter = Hdf5_Spot.Writer.Filter_Shuffle_Deflate,
+            Filter = Hdf5_Spot.Writer.Filter_Deflate
+              or else Filter = Hdf5_Spot.Writer.Filter_Shuffle_Deflate,
+            Elem_Size, Level, E2);
+         if E2 /= None then
+            Error := E2;
+            return;
+         end if;
+         if St = 0 or else St > Max_Stored_Chunk then
+            Error := Bad_Layout;
+            return;
+         end if;
+      end if;
+      Stored := St;
+      Error := None;
+   end Gather_Chunk;
+
+   --  One chunked value: gather each chunk row-major from the
+   --  caller's buffer, optionally apply the filter pipeline, and
+   --  either measure the stored size (To_File = False) or write it
+   --  at the planned address (To_File = True).
+   procedure Chunk_Value
+     (H           : Handle;
+      Src         : System.Address;
+      Rank        : Natural;
+      Dims        : Dataset.Dim_Array;
+      Chunk_Dims  : Dataset.Dim_Array;
+      Elem_Size   : Natural;
+      Chunk_Count : Natural;
+      Chunk_Bytes : Natural;
+      Filter      : Hdf5_Spot.Writer.Filter_Kind;
+      Level       : Natural;
+      Stored      : out Hdf5_Spot.Writer.Chunk_Size_Array;
+      Addrs       : Hdf5_Spot.Writer.Chunk_Offset_Array;
+      First       : Natural;
+      To_File     : Boolean;
+      Tmp         : in out Byte_Buffer;
+      Filt        : in out Byte_Buffer;
+      Error       : out Error_Kind)
+   is
+      use Hdf5_Spot.Writer;
+      Origin : Dataset.Dim_Array := [others => 0];
+      E2     : Error_Kind;
+      St     : Natural;
+   begin
+      Error := Bad_Layout;
+      if Rank not in 1 .. Dataset.Max_Dims
+        or else Elem_Size not in 1 | 2 | 4 | 8
+        or else Chunk_Count not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
+        or else First not in 1 .. Hdf5_Spot.Writer.Max_Write_Chunks
+        or else First + Chunk_Count - 1 > Hdf5_Spot.Writer.Max_Write_Chunks
+        or else Chunk_Bytes not in 1 .. Max_Read_Chunk
+        or else Chunk_Bytes > Tmp'Length
+      then
+         return;
+      end if;
+      if Level > 9
+        or else (Filter /= Hdf5_Spot.Writer.Filter_None
+                 and then Filt'Length < Max_Stored_Chunk)
+      then
+         return;
+      end if;
+
+      for C in 0 .. Chunk_Count - 1 loop
+         Gather_Chunk
+           (Src, Rank, Dims, Chunk_Dims, Elem_Size, Origin,
+            Chunk_Bytes, Filter, Level, Tmp, Filt, St, E2);
+         if E2 /= None then
+            Error := E2;
+            return;
          end if;
          if C + 1 > Hdf5_Spot.Writer.Max_Write_Chunks then
             Error := Bad_Layout;
@@ -2703,7 +2751,6 @@ package body Hdf5_Spot.Groups is
       end loop;
       Error := None;
    end Chunk_Value;
-
 
    --  Exact-division chunk geometry, used by the measuring pass
    --  before the planner has run. The planner re-validates.
@@ -2767,6 +2814,551 @@ package body Hdf5_Spot.Groups is
       end;
       return True;
    end Chunk_Geometry;
+
+   --  Streamed chunk payloads and v1 B-tree metadata (v0.18.0).
+   --  Leaves are emitted as their 64 entries complete (the previous
+   --  leaf waits for the next chunk's stored size, which becomes its
+   --  terminator key); parent levels cascade from bounded per-level
+   --  boundary windows. Only one node buffer and at most 64 boundary
+   --  records per level are live, so the chunk count is not bounded
+   --  by an in-memory pool. The caller has already reserved
+   --  [Tree_Addr, Tree_Addr + Nodes*Node_Sz) and starts payloads at
+   --  Payload_Start; Payload_End is the first byte after the last
+   --  chunk.
+   procedure Write_Chunked_Streamed
+     (H             : Handle;
+      Src           : System.Address;
+      Rank          : Natural;
+      Dims          : Dataset.Dim_Array;
+      Chunk_Dims    : Dataset.Dim_Array;
+      Elem_Size     : Natural;
+      Chunk_Count   : Natural;
+      Chunk_Bytes   : Natural;
+      Filter        : Hdf5_Spot.Writer.Filter_Kind;
+      Level         : Natural;
+      Tree_Addr     : File_Offset;
+      Nodes         : Natural;
+      Payload_Start : File_Offset;
+      Payload_End   : out File_Offset;
+      Tmp           : in out Byte_Buffer;
+      Filt          : in out Byte_Buffer;
+      Error         : out Error_Kind)
+   is
+      use Hdf5_Spot.Writer;
+      Node_Sz : constant Natural := Chunk_Btree_Size (Rank);
+      Two_K   : constant Natural := 2 * Chunk_Btree_K;
+
+      type Boundary is record
+         First_Origin : Dataset.Dim_Array;
+         First_Stored : Natural;
+         End_Origin   : Dataset.Dim_Array;
+         End_Stored   : Natural;
+         End_Edge     : Boolean;
+         Addr         : File_Offset;
+      end record;
+
+      type Boundary_Array is
+        array (Positive range 1 .. Two_K) of Boundary;
+      type Boundary_Table is
+        array (Natural range 0 .. Max_Stream_Levels - 1) of Boundary_Array;
+
+      Blank : constant Boundary :=
+        (First_Origin => [others => 0], First_Stored => 0,
+         End_Origin => [others => 0], End_Stored => 0,
+         End_Edge => False, Addr => 0);
+
+      Counts    : array (0 .. Max_Stream_Levels - 1) of Natural :=
+        [others => 0];
+      First_Idx : array (0 .. Max_Stream_Levels - 1) of Natural :=
+        [others => 0];
+      Emitted   : array (0 .. Max_Stream_Levels - 1) of Natural :=
+        [others => 0];
+      Pending   : Boundary_Table := [others => [others => Blank]];
+      Pending_N : array (0 .. Max_Stream_Levels - 1) of Natural :=
+        [others => 0];
+
+      Node_Buf  : Byte_Buffer (1 .. Buffer_Index (5_736)) := [others => 0];
+      Leaf      : Chunk_Node_Entry_Array (1 .. Two_K) :=
+        [others => (Origin => [others => 0], Stored => 0, Addr => 0)];
+      Entries   : Chunk_Node_Entry_Array (1 .. Two_K) :=
+        [others => (Origin => [others => 0], Stored => 0, Addr => 0)];
+      Origin    : Dataset.Dim_Array := [others => 0];
+      Last_Orig : Dataset.Dim_Array := [others => 0];
+      Leaf_N    : Natural := 0;
+      Payload   : File_Offset := Payload_Start;
+      St        : Natural := 0;
+      E2        : Error_Kind := None;
+      Levels    : Natural := 0;
+
+      procedure Add_Pending (Lev : Natural; B : Boundary) is
+      begin
+         Pending_N (Lev) := Pending_N (Lev) + 1;
+         Pending (Lev) (Pending_N (Lev)) := B;
+      end Add_Pending;
+
+      procedure Flush_Level (Child_Lev : Natural);
+
+      procedure Flush_Level (Child_Lev : Natural) is
+         N          : constant Natural := Pending_N (Child_Lev);
+         Parent_Lev : constant Natural := Child_Lev + 1;
+         B          : Boundary;
+         Idx        : Natural;
+         Addr       : File_Offset;
+         Left       : File_Offset;
+         Right      : File_Offset;
+      begin
+         if N not in 1 .. Two_K or else Parent_Lev >= Levels then
+            E2 := Bad_Layout;
+            return;
+         end if;
+         Idx := First_Idx (Parent_Lev) + Emitted (Parent_Lev);
+         Addr := Tree_Addr + Unsigned_64 (Idx - 1) * Unsigned_64 (Node_Sz);
+         Left :=
+           (if Emitted (Parent_Lev) = 0 then Unsigned_64'Last
+            else Addr - File_Offset (Node_Sz));
+         Right :=
+           (if Idx = First_Idx (Parent_Lev)
+                     + Counts (Parent_Lev) - 1
+            then Unsigned_64'Last
+            else Addr + File_Offset (Node_Sz));
+         for J in 1 .. N loop
+            Entries (J) :=
+              (Origin => Pending (Child_Lev) (J).First_Origin,
+               Stored => Pending (Child_Lev) (J).First_Stored,
+               Addr   => Pending (Child_Lev) (J).Addr);
+         end loop;
+         B :=
+           (First_Origin => Pending (Child_Lev) (1).First_Origin,
+            First_Stored => Pending (Child_Lev) (1).First_Stored,
+            End_Origin   => Pending (Child_Lev) (N).End_Origin,
+            End_Stored   => Pending (Child_Lev) (N).End_Stored,
+            End_Edge     => Pending (Child_Lev) (N).End_Edge,
+            Addr         => Addr);
+         Encode_Chunk_Node
+           (Node_Buf (1 .. Node_Sz), Rank, Parent_Lev, Entries (1 .. N),
+            (Origin => B.End_Origin, Stored => B.End_Stored, Addr => 0),
+            B.End_Edge, Left, Right, Elem_Size, E2);
+         if E2 /= None then
+            return;
+         end if;
+         Stream_File.Write_At
+           (H, Addr, Node_Buf (1 .. Node_Sz), E2);
+         if E2 /= None then
+            return;
+         end if;
+         Pending_N (Child_Lev) := 0;
+         Emitted (Parent_Lev) := Emitted (Parent_Lev) + 1;
+         if Counts (Parent_Lev) = 1 then
+            return;
+         end if;
+         Add_Pending (Parent_Lev, B);
+         if Pending_N (Parent_Lev) = Two_K
+           or else Emitted (Parent_Lev) = Counts (Parent_Lev)
+         then
+            Flush_Level (Parent_Lev);
+         end if;
+      end Flush_Level;
+
+      procedure Emit_Leaf
+        (N    : Natural;
+         Term : Chunk_Node_Entry;
+         Edge : Boolean)
+      is
+         Idx   : constant Natural := Emitted (0) + 1;
+         Addr  : constant File_Offset :=
+           Tree_Addr + Unsigned_64 (Idx - 1) * Unsigned_64 (Node_Sz);
+         Left  : constant File_Offset :=
+           (if Idx = 1 then Unsigned_64'Last
+            else Addr - File_Offset (Node_Sz));
+         Right : constant File_Offset :=
+           (if Idx = Counts (0) then Unsigned_64'Last
+            else Addr + File_Offset (Node_Sz));
+         B     : constant Boundary :=
+           (First_Origin => Leaf (1).Origin,
+            First_Stored => Leaf (1).Stored,
+            End_Origin   => Term.Origin,
+            End_Stored   => Term.Stored,
+            End_Edge     => Edge,
+            Addr         => Addr);
+      begin
+         if N not in 1 .. Two_K then
+            E2 := Bad_Layout;
+            return;
+         end if;
+         Encode_Chunk_Node
+           (Node_Buf (1 .. Node_Sz), Rank, 0, Leaf (1 .. N), Term, Edge,
+            Left, Right, Elem_Size, E2);
+         if E2 /= None then
+            return;
+         end if;
+         Stream_File.Write_At
+           (H, Addr, Node_Buf (1 .. Node_Sz), E2);
+         if E2 /= None then
+            return;
+         end if;
+         Emitted (0) := Emitted (0) + 1;
+         Add_Pending (0, B);
+         if Levels > 1
+           and then (Pending_N (0) = Two_K
+                     or else Emitted (0) = Counts (0))
+         then
+            Flush_Level (0);
+         end if;
+      end Emit_Leaf;
+
+   begin
+      Payload_End := Payload_Start;
+      Error := Bad_Layout;
+      if Rank not in 1 .. Dataset.Max_Dims
+        or else Chunk_Count not in 1 .. Max_Stream_Chunks
+        or else Chunk_Bytes not in 1 .. Max_Read_Chunk
+        or else Chunk_Bytes > Tmp'Length
+        or else Elem_Size not in 1 | 2 | 4 | 8
+        or else Level > 9
+        or else (Filter /= Filter_None
+                 and then Filt'Length < Max_Stored_Chunk)
+        or else Nodes /= Chunk_Tree_Nodes (Chunk_Count)
+      then
+         return;
+      end if;
+
+      Levels := Chunk_Tree_Levels (Chunk_Count);
+      if Levels not in 1 .. Max_Stream_Levels
+        or else Nodes /= Chunk_Tree_Nodes (Chunk_Count)
+      then
+         return;
+      end if;
+      Counts (0) := (Chunk_Count + Two_K - 1) / Two_K;
+      for L in 1 .. Levels - 1 loop
+         Counts (L) := (Counts (L - 1) + Two_K - 1) / Two_K;
+      end loop;
+      First_Idx (0) := 1;
+      for L in 1 .. Levels - 1 loop
+         First_Idx (L) := First_Idx (L - 1) + Counts (L - 1);
+      end loop;
+      if First_Idx (Levels - 1) + Counts (Levels - 1) - 1 /= Nodes then
+         return;
+      end if;
+
+      for C in 1 .. Chunk_Count loop
+         Gather_Chunk
+           (Src, Rank, Dims, Chunk_Dims, Elem_Size, Origin,
+            Chunk_Bytes, Filter, Level, Tmp, Filt, St, E2);
+         if E2 /= None then
+            Error := E2;
+            return;
+         end if;
+         if Filter = Filter_None then
+            Stream_File.Write_At
+              (H, Payload,
+               Tmp (Tmp'First .. Tmp'First + Chunk_Bytes - 1), E2);
+         else
+            if Filt'First + Buffer_Index (St) - 1 > Filt'Last then
+               Error := Bad_Layout;
+               return;
+            end if;
+            Stream_File.Write_At
+              (H, Payload,
+               Filt (Filt'First .. Filt'First + St - 1), E2);
+         end if;
+         if E2 /= None then
+            Error := E2;
+            return;
+         end if;
+
+         --  Chunk C+1 starts a new leaf: the completed leaf's
+         --  terminator is this chunk's key.
+         if C > 1 and then (C - 1) mod Two_K = 0 then
+            Emit_Leaf
+              (Leaf_N,
+               (Origin => Origin, Stored => St, Addr => 0), False);
+            if E2 /= None then
+               Error := E2;
+               return;
+            end if;
+            Leaf_N := 0;
+         end if;
+
+         Leaf_N := Leaf_N + 1;
+         Leaf (Leaf_N) :=
+           (Origin => Origin, Stored => St, Addr => Payload);
+         Last_Orig := Origin;
+         if Payload > Unsigned_64'Last - Unsigned_64 (St) then
+            Error := Bad_Offset;
+            return;
+         end if;
+         Payload := Payload + File_Offset (St);
+
+         --  Next chunk: row-major odometer over the chunk grid.
+         declare
+            D : Natural := Rank;
+         begin
+            loop
+               Origin (D) := Origin (D) + Chunk_Dims (D);
+               if Origin (D) < Dims (D) then
+                  exit;
+               end if;
+               Origin (D) := 0;
+               exit when D = 1;
+               D := D - 1;
+            end loop;
+         end;
+      end loop;
+
+      if Leaf_N = 0 then
+         Error := Bad_Layout;
+         return;
+      end if;
+      Emit_Leaf
+        (Leaf_N,
+         (Origin => Last_Orig, Stored => 0, Addr => 0), True);
+      if E2 /= None then
+         Error := E2;
+         return;
+      end if;
+      if Emitted (0) /= Counts (0)
+        or else Emitted (Levels - 1) /= 1
+      then
+         Error := Bad_Layout;
+         return;
+      end if;
+      Payload_End := Payload;
+      Error := None;
+   end Write_Chunked_Streamed;
+
+   --  Streamed multi-file writer: headers are encoded after the
+   --  payload pass because dataset data addresses depend on the
+   --  compressed chunk sizes. Chunk trees live in reserved regions
+   --  between Header_End and Meta_End, so the 1 MiB header image no
+   --  longer bounds the chunk count.
+   procedure Write_Streamed_Multi
+     (File_Path  : String;
+      N_Groups   : Natural;
+      Groups     : Hdf5_Spot.Writer.Group_In_Array;
+      N_Datasets : Natural;
+      WDatasets  : Hdf5_Spot.Writer.Dataset_In_Array;
+      Specs      : Dataset_Spec_Array;
+      N_Attrs    : Natural;
+      Attrs      : Hdf5_Spot.Writer.Attr_In_Array;
+      Error      : out Error_Kind)
+   is
+      use Hdf5_Spot.Writer;
+      use System.Storage_Elements;
+      Layout  : Multi_Layout;
+      Img     : Byte_Buffer (1 .. Buffer_Index (Max_Write_Meta));
+      Tmp     : Byte_Buffer (1 .. Buffer_Index (Max_Read_Chunk));
+      Filt    : Byte_Buffer (1 .. Buffer_Index (Max_Stored_Chunk));
+      Last    : Natural := 0;
+      H       : Stream_File.Handle := Stream_File.Handle'First;
+      E       : Error_Kind;
+      Cur     : File_Offset;
+      Data_Addrs : Hdf5_Spot.Writer.Chunk_Offset_Array := [others => 0];
+      Spec_Idx : array (Positive range 1 .. Max_Write_Datasets)
+        of Natural := [others => 0];
+   begin
+      Plan_Multi_File_Streamed
+        (N_Groups, Groups, N_Datasets, WDatasets, N_Attrs, Attrs,
+         Layout, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+      if Layout.Header_End = 0
+        or else Layout.Header_End > File_Offset (Max_Write_Meta)
+        or else Layout.Meta_End /= Layout.Payload_Start
+      then
+         Error := Unsupported;
+         return;
+      end if;
+
+      --  Map sorted layout rows back to the caller's input rows.
+      for D in 1 .. Layout.N_Datasets loop
+         for S in 1 .. N_Datasets loop
+            if WDatasets (S).Path_Len = Layout.Datasets (D).Path_Len then
+               declare
+                  Same : Boolean := True;
+               begin
+                  for B in 1 .. Max_Write_Path loop
+                     exit when B > WDatasets (S).Path_Len;
+                     if WDatasets (S).Path (B) /= Layout.Datasets (D).Path (B)
+                     then
+                        Same := False;
+                     end if;
+                  end loop;
+                  if Same then
+                     Spec_Idx (D) := S;
+                  end if;
+               end;
+            end if;
+         end loop;
+         if Spec_Idx (D) = 0 then
+            Error := Bad_Layout;
+            return;
+         end if;
+      end loop;
+
+      Stream_File.Create_Write (File_Path, H, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+      Cur := Layout.Payload_Start;
+
+      for D in 1 .. Layout.N_Datasets loop
+         declare
+            S : constant Natural := Spec_Idx (D);
+            Sent : Unsigned_64 := 0;
+         begin
+            if S not in 1 .. N_Datasets then
+               Stream_File.Close (H);
+               Error := Bad_Layout;
+               return;
+            end if;
+            Data_Addrs (D) := Cur;
+            if Layout.Datasets (D).Is_Chunked then
+               Write_Chunked_Streamed
+                 (H, Specs (S).Data_Addr,
+                  Layout.Datasets (D).Rank, Specs (S).Dims,
+                  Layout.Datasets (D).Chunk_Dims,
+                  Layout.Datasets (D).Elem_Size,
+                  Layout.Datasets (D).Chunk_Count,
+                  Layout.Datasets (D).Chunk_Bytes,
+                  Layout.Datasets (D).Chunk_Filter,
+                  Layout.Datasets (D).Chunk_Level,
+                  Layout.Datasets (D).Chunk_Tree_Addr,
+                  Layout.Datasets (D).Chunk_Tree_Nodes,
+                  Cur, Cur, Tmp, Filt, E);
+               if E /= None then
+                  Stream_File.Close (H);
+                  Error := E;
+                  return;
+               end if;
+            else
+               if Specs (S).Data_Len /= Layout.Datasets (D).Data_Size then
+                  Stream_File.Close (H);
+                  Error := Bad_Layout;
+                  return;
+               end if;
+               while Sent < Specs (S).Data_Len loop
+                  declare
+                     Want : constant Unsigned_64 :=
+                       Unsigned_64'Min
+                         (Specs (S).Data_Len - Sent,
+                          Unsigned_64 (Max_Read_Chunk));
+                     Got : constant Natural := Natural (Want);
+                  begin
+                     for I in 1 .. Got loop
+                        Tmp (Buffer_Index (I)) :=
+                          U8_Overlay.To_Pointer
+                            (Specs (S).Data_Addr
+                             + Storage_Offset (Sent)
+                             + Storage_Offset (I - 1)).all;
+                     end loop;
+                     Stream_File.Write_At
+                       (H, Cur + Sent,
+                        Tmp (Tmp'First .. Tmp'First + Got - 1), E);
+                     if E /= None then
+                        Stream_File.Close (H);
+                        Error := E;
+                        return;
+                     end if;
+                     Sent := Sent + Want;
+                  end;
+               end loop;
+               if Cur > Unsigned_64'Last - Specs (S).Data_Len then
+                  Stream_File.Close (H);
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               Cur := Cur + Specs (S).Data_Len;
+            end if;
+         end;
+      end loop;
+
+      --  Headers last: only now are payload addresses final.
+      Encode_Superblock
+        (Img, Last, Cur, Layout.Groups (1).Header_Addr, E);
+      if E /= None then
+         Stream_File.Close (H);
+         Error := E;
+         return;
+      end if;
+      for G in 1 .. Layout.N_Groups loop
+         Encode_Group_Header_Attrs
+           (Img, Last, Layout.Groups (G).Btree_Addr,
+            Layout.Groups (G).Heap_Addr,
+            Layout.Groups (G).N_Attrs, Attrs,
+            Layout.Groups (G).Attr_Idx, E);
+         if E /= None then
+            Stream_File.Close (H);
+            Error := E;
+            return;
+         end if;
+         Encode_Btree_1
+           (Img, Last, Layout.Groups (G).Snod_Addr,
+            Layout.Groups (G).Links
+              (Layout.Groups (G).N_Links).Heap_Off, E);
+         if E /= None then
+            Stream_File.Close (H);
+            Error := E;
+            return;
+         end if;
+         Encode_Snod_N
+           (Img, Last, Layout.Groups (G).Links,
+            Layout.Groups (G).N_Links, E);
+         if E /= None then
+            Stream_File.Close (H);
+            Error := E;
+            return;
+         end if;
+         Encode_Heap_Multi
+           (Img, Last, Layout.Groups (G).Links,
+            Layout.Groups (G).N_Links,
+            Layout.Groups (G).Heap_Seg,
+            Layout.Groups (G).Heap_Seg_Len, E);
+         if E /= None then
+            Stream_File.Close (H);
+            Error := E;
+            return;
+         end if;
+      end loop;
+      for D in 1 .. Layout.N_Datasets loop
+         declare
+            S : constant Natural := Spec_Idx (D);
+         begin
+            Encode_Dataset_Header_Attrs
+              (Img, Last, Specs (S).Rank, Specs (S).Dims,
+               Specs (S).D_Class, Specs (S).D_Flags, Specs (S).D_Size,
+               Data_Addrs (D), Layout.Datasets (D).Data_Size,
+               Layout.Datasets (D).Is_Chunked,
+               Layout.Datasets (D).Chunk_Dims,
+               Layout.Datasets (D).Chunk_Btree_Addr,
+               Layout.Datasets (D).Chunk_Filter,
+               Layout.Datasets (D).Chunk_Level,
+               Layout.Datasets (D).N_Attrs, Attrs,
+               Layout.Datasets (D).Attr_Idx, E);
+            if E /= None then
+               Stream_File.Close (H);
+               Error := E;
+               return;
+            end if;
+         end;
+      end loop;
+      if File_Offset (Last) /= Layout.Header_End then
+         Stream_File.Close (H);
+         Error := Bad_Layout;
+         return;
+      end if;
+      Stream_File.Write_At
+        (H, 0, Img (Img'First .. Img'First + Last - 1), E);
+      if E /= None then
+         Stream_File.Close (H);
+         Error := E;
+         return;
+      end if;
+      Stream_File.Close (H);
+      Error := None;
+   end Write_Streamed_Multi;
 
    procedure Create_Multi_File
      (File_Path  : String;
@@ -2921,6 +3513,25 @@ package body Hdf5_Spot.Groups is
               Attrs (A).Data (Buffer_Index (B));
          end loop;
       end loop;
+
+      --  Any chunked request takes the streamed path: chunk trees are
+      --  written into reserved regions and are not bounded by the
+      --  1 MiB header image or the legacy 5,000-chunk pool.
+      declare
+         Any_Chunked : Boolean := False;
+      begin
+         for D in 1 .. N_Datasets loop
+            if WDatasets (D).Chunk_Rank /= 0 then
+               Any_Chunked := True;
+            end if;
+         end loop;
+         if Any_Chunked then
+            Write_Streamed_Multi
+              (File_Path, N_Groups, WGroups, N_Datasets, WDatasets,
+               Datasets, N_Attrs, WAttrs, Error);
+            return;
+         end if;
+      end;
 
       --  Assign each chunked dataset a slice of the global chunk pool,
       --  then measure filtered chunks: B-tree keys carry stored sizes,

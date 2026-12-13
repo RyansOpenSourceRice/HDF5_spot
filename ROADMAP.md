@@ -4,7 +4,7 @@ Silver is the starting point, not the end state. Tests ship from day one.
 Each entry below moves the contract in `SPECIFICATION.md` and records the
 delta in `CHANGELOG.md` in the same change.
 
-## Works today (v0.17.0)
+## Works today (v0.18.0)
 
 - Superblock parse: versions 0/2/3, sizes of offsets/lengths 2/4/8.
   Superblock v2 write with Jenkins checksum.
@@ -75,9 +75,11 @@ delta in `CHANGELOG.md` in the same change.
   v2 B-tree chunk indexes, partial edges, sparse fill values,
   >1 MiB unfiltered chunks, and corrupted FA/EA/BT2 headers).
 - Chunked writes scale up: partial-edge chunks store the full chunk
-  with a zeroed edge, v1 chunk B-trees pack multiple leaves and up to
-  depth 3 (5,000 total chunks, 1 MiB metadata), and contiguous values
-  above 1 MiB stream from the caller pointer.
+  with a zeroed edge; v1 chunk B-trees are built bottom-up with
+  streamed per-leaf/per-level metadata, so a dataset may hold up to
+  100,000,000 chunks and depth 4 without a chunk pool or whole-tree
+  image; filtered chunks are compressed once during the payload pass;
+  and contiguous values above 1 MiB stream from the caller pointer.
 - Old-style (symbol-table) groups stream through an unbounded cursor:
   300- and 10,000-link fixtures list in lexicographic order, path
   lookup descends the B-tree by key, the C listing reports the exact
@@ -104,12 +106,12 @@ files, and symbolic links. Reads of unsupported structures return
 `Unsupported`, never a misread; the writer refuses them before
 emitting a byte.
 
-### Chunked write gaps (v0.17.0 -> next chunk milestone)
+### Chunked write gaps (v0.18.0 -> next chunk milestone)
 
-- **Larger object counts.** More than 5,000 total chunks, more than 8
-  datasets, more than 8 links per group, and more than 7 explicit
-  groups need a larger metadata policy and, for groups, multi-SNOD
-  B-trees.
+- **Larger object counts.** More than 8 datasets, more than 8 links
+  per group, and more than 7 explicit groups need a larger metadata
+  policy and, for groups, multi-SNOD B-trees. Chunk counts are already
+  streamed up to 100,000,000 per dataset.
 - **True per-chunk streaming.** A chunk is still gathered into one
   bounded buffer (at most 1 MiB); unfiltered chunks above 1 MiB would
   need segment-wise payload writes and B-tree address planning.
@@ -130,7 +132,7 @@ emitting a byte.
 - **Shared datatype/dataspace references** inside attribute
   messages.
 
-### Read coverage still to come (v0.18.0+)
+### Read coverage still to come (v0.19.0+)
 
 Each of these is one milestone, promoted from `Unsupported` only
 with its own oracle fixtures:
@@ -142,7 +144,7 @@ with its own oracle fixtures:
 - **Committed dataspaces**: decode/resolve is present, but libhdf5
   2.0 has no `H5Scommit`; E2E needs a producer or a hand-built file.
 
-## Phases (v0.17.0 complete)
+## Phases (v0.18.0 complete)
 
 - v0.5.0: write path (v2 superblock + one contiguous dataset per
   file), layout planner, three structural lessons (K-sized nodes,
@@ -194,8 +196,10 @@ with its own oracle fixtures:
 - v0.17.0: writer scale-up — partial-edge chunks, multi-leaf/deep v1
   chunk B-tree (5,000 total chunks, 1 MiB metadata), and values above
   1 MiB streamed from the caller pointer.
-- v0.18.0: streamed write metadata for unbounded chunk counts and
-  dense/fractal-heap writes.
+- v0.18.0: streamed chunk metadata — per-leaf/per-level writing, any
+  depth up to 100,000,000 chunks per dataset, headers encoded after
+  the payload pass, and one-pass filtered chunks.
+- v0.19.0: dense/fractal-heap writes for groups and attributes.
 - v1.0.0: stabilized C ABI, proof level above Silver on the parsing core,
   500 TiB streaming soak tests.
 

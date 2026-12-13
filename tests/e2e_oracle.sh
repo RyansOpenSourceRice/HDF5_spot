@@ -1220,6 +1220,48 @@ sys.exit(0 if np.array_equal(a,w) else 1)" "$W17/c_large.h5"
   else
     no "C 2 MiB contiguous write"
   fi
+  # ---- streamed chunk metadata: >5,000 chunks, depth 4 (v0.18.0)
+  W18="$TMP/w18"
+  mkdir -p "$W18"
+  if "$BIN/write_unbounded" "$W18/unbounded.h5"; then
+    ok "unbounded writer file"
+  else
+    no "unbounded writer file"
+  fi
+  for spec in     "deep:np.arange(300000,dtype=np.int32)"     "pairs:((np.arange(200000)*7) % 65536).astype(np.int32)"     "grid:(np.arange(33*17)+1).reshape(33,17).astype(np.int32)" \
+    "cube:(np.arange(256)+1).reshape(2,2,2,2,2,2,2,2).astype(np.int32)"; do
+    name=${spec%%:*}
+    expr=${spec#*:}
+    python3 -c "import h5py,numpy as np,sys; \
+a=h5py.File(sys.argv[1],'r')['$name'][...]; \
+w=$expr; \
+sys.exit(0 if np.array_equal(a,w) else 1)" \
+      "$W18/unbounded.h5"
+    if [ $? -eq 0 ]; then
+      ok "unbounded $name matches h5py"
+    else
+      no "unbounded $name matches h5py"
+    fi
+  done
+  if python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['deep'][...].tobytes())" \
+       "$W18/unbounded.h5" > "$W18/deep.want" &&
+     "$BIN/read_dataset" "$W18/unbounded.h5" /deep > "$W18/deep.got" &&
+     cmp -s "$W18/deep.got" "$W18/deep.want"; then
+    ok "unbounded depth-4 tree via our reader"
+  else
+    no "unbounded depth-4 tree via our reader"
+  fi
+  if h5dump -d /deep "$W18/unbounded.h5" 2>/dev/null | \
+       grep -q "(299999): 299999"; then
+    ok "h5dump reads the 300,000-chunk tree"
+  else
+    no "h5dump reads the 300,000-chunk tree"
+  fi
+  if h5ls -r "$W18/unbounded.h5" | grep -q "/pairs"; then
+    ok "h5ls lists the streamed multi-dataset file"
+  else
+    no "h5ls lists the streamed multi-dataset file"
+  fi
 else
   echo "skip: python3+h5py absent, writer scale-up oracle skipped"
 fi
