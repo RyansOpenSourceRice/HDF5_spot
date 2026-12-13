@@ -1,4 +1,4 @@
-# DESIGN — hdf5_spot v0.16.0
+# DESIGN — hdf5_spot v0.17.0
 
 Audience: the next maintainer re-deriving the architecture. `SPECIFICATION.md`
 is the contract; this file is the reasoning. `ROADMAP.md` is the direction.
@@ -658,6 +658,57 @@ keeps the parsed header in its object cache.
 A cold gate after v0.16.0: flow 582 checks, Silver 3,646 checks, zero
 unproved, project peak engine RSS 2,162 MiB under the 6 GiB per-tool
 address-space cap.
+
+A cold gate after v0.17.0: flow 576 checks, Silver 3,541 checks, zero
+unproved, project peak engine RSS 2,535 MiB under the same cap.
+
+## Chunked writes: measured facts and layering (v0.17.0)
+
+Measured with h5py 3.16 / HDF5 2.0 before the writer scale-up:
+
+- A 5×5 int32 dataset with 3×3 chunks stores **four 36-byte chunks**.
+  Edge chunks are written at the full chunk shape; the out-of-edge
+  region is fill/zero. The reader already exposes only the valid part.
+- A 100-chunk v1 B-tree is a level-1 root with two leaves. libhdf5's
+  insertion split produced 57 + 43 entries; optimal packing gives
+  64 + 36. Nodes hold at most 2K = 64 entries; reads do not require a
+  minimum occupancy.
+- A 5,000-chunk tree is depth 3. libhdf5 built 91 nodes (88 leaves);
+  optimal packing needs 82 (79 leaves + 2 level-1 + root).
+- A v1 chunk node is `24 + 64*(key+8) + key` bytes with
+  `key = 8 + (Rank+1)*8`: **2,096 B** at rank 1, **5,736 B** at rank
+  8. A rank-8 depth-3 tree of 82 nodes is **470,352 B**.
+- Parent entries duplicate the first key of each child. A leaf
+  terminator is the next chunk key; the last leaf's terminator is its
+  **last chunk origin** with stored size 0 and the element-size key
+  (not the dataspace dims). This was the difference that made h5py
+  ignore the last chunks in an early build.
+
+The writer uses one global chunk pool: `Chunk_Size_Array` and
+`Chunk_Offset_Array` are indexed by a global chunk number, each
+dataset carries `Chunk_First`/`Chunk_Count`, and the planner fills a
+global `Chunk_Stored`/`Chunk_Addr` plus the tree block. `Max_Write_Chunks`
+= 5,000 is a total budget, `Max_Write_Meta` = 1 MiB covers the tree
+blocks and headers, and `Max_Write_Tree_Nodes` = 96 bounds one tree.
+The tree builder (`Writer.Encode_Chunk_Tree`) is a deterministic
+bottom-up pass: full leaves, then each parent level, root last; it is
+SPARK-On and uses fixed key/node records. The gather
+(`Groups.Chunk_Value`) is SPARK-Off: it zeroes the full chunk, copies
+only valid rows/elements from the caller's pointer, and filters the
+full chunk. Contiguous values stream from the caller pointer in
+`Max_Read_Chunk` segments; there is no per-value cap. Edge bytes are
+the default zero fill, matching the writer's fill subset.
+
+The tree geometry (`Chunk_Tree_Levels/Nodes/Bytes`) and the planner
+remain SPARK-On. `Encode_Chunk_Tree` is the one SPARK-Off subprogram,
+with a proved Pre/Post boundary: it is a pure byte builder over
+bounded node records, and the 5,000-chunk/deep-tree node arithmetic
+exceeded the per-check proof budget (the bound-heavy body produced
+dozens of unproved arithmetic checks). Its callers rely on the
+contract, and the encoder is covered by the 100- and 4,995-chunk
+differential fixtures, partial edges, filters, and h5py/h5dump reads.
+This is a deliberate proof-boundary exception like `Stream_File` and
+`C_API`, not an unproved parser.
 
 ## Chunked reads: measured facts and layering (v0.13.0)
 

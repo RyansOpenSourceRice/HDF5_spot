@@ -1,4 +1,4 @@
-# SPECIFICATION — hdf5_spot v0.16.0
+# SPECIFICATION — hdf5_spot v0.17.0
 
 Authoritative behavioral contract. `DESIGN.md` explains why; this file says what.
 `ROADMAP.md` records what is planned. Change the behavior → update this file
@@ -87,8 +87,8 @@ crate/GPR `hdf5_spot`.
   checksum), a one-link old-style group (K-sized B-tree and SNOD
   nodes, local heap with one free block), and a version-1 dataset
   header (dataspace without maxima, datatype, contiguous layout
-  v3). The value streams from the caller buffer in chunks; values
-  above 1 MiB report `HDF5_NO_SPACE`. Existing files are truncated;
+  v3). The value streams from the caller pointer in `Max_Read_Chunk`
+  segments; there is no per-value cap. Existing files are truncated;
   partial files may remain after `Io_Error`.
 - Attributes (v0.8.0): created with the file, scalar little-endian
   integer/float values, inline in their object's version-1 header
@@ -137,8 +137,9 @@ crate/GPR `hdf5_spot`.
   attributes per object, `Max_Attr_Name` = 256, `Max_Attr_Data` = 64
   value bytes, `Max_Attr_Msg` = 1024 message bytes,
   `Max_Chain_Blocks` = 8 continuation blocks per header,
-  `Max_Write_Chunks` = 64 chunks per chunked dataset,
-  `Max_Write_Meta` = 65536 bytes of written metadata,
+  `Max_Write_Chunks` = 5000 total chunks per file,
+  `Max_Write_Tree_Nodes` = 96 nodes per chunk B-tree,
+  `Max_Write_Meta` = 1048576 bytes of written metadata,
   `Max_Stored_Chunk` = `Max_Read_Chunk` + 4096 bytes (deflate
   headroom: `compressBound(1 MiB)` is +333 on current zlib and at
   most +1061 on older versions).
@@ -354,8 +355,9 @@ crate/GPR `hdf5_spot`.
     value bytes are exact and only the display class is signed.
     `hdf5_write_dataset_file` validates everything upfront (rank,
     sizes, product, exact length) and reports `Bad_Layout` for
-    malformed input, `Unsupported` for valid-but-unemittable kinds,
-    `No_Space` for values above 1 MiB.
+    malformed input and `Unsupported` for valid-but-unemittable
+    kinds. Values of any size stream from the caller's pointer in
+    `Max_Read_Chunk` segments; there is no per-value cap.
 15a. Multi-file writes (`Writer.Plan_Multi_File`,
    `Groups.Create_Multi_File`, `hdf5_write_multi_file`) generalize
    rule 15: root plus explicit/implicit groups (total including root
@@ -368,10 +370,11 @@ crate/GPR `hdf5_spot`.
    B-tree/heap addresses (dataset links stay cache type 0). Heap
    segments pack NUL-terminated names with one trailing free block.
    Float datatype messages carry precision - 1 in bytes 2-3 (31/63).
-   Each value is at most `Max_Read_Chunk` (1 MiB, `HDF5_NO_SPACE`
-   above) and metadata at most `Max_Write_Meta` (65536,
-   Unsupported above; chunked datasets add one B-tree leaf each,
-   up to 5,736 bytes at rank 8).
+   Values are streamed in `Max_Read_Chunk` segments; a contiguous
+   value has no per-value cap. Metadata is at most `Max_Write_Meta`
+   (1 MiB, `Unsupported` above); each chunked dataset adds a
+   multi-level B-tree block (up to 82 nodes, 5,736 bytes each at
+   rank 8, for the 5,000-chunk ceiling).
 15b. Attribute writes (`Writer.Place_Multi_Attrs`,
    `Encode_Attribute_Messages`, `Groups.Create_Multi_File`,
    `hdf5_write_multi_file_attrs`) create scalar attributes with the
@@ -390,27 +393,33 @@ crate/GPR `hdf5_spot`.
    continuation-block emission, and array/string/enum/compound
    values are `Unsupported` (readers still follow other writers'
    continuations and stream dense storage).
-15c. Chunked writes (`Writer.Chunk_Btree_Size`,
-   `Encode_Chunk_Btree`, `Dataset_In.Chunk_Rank`/`Chunk_Dims`,
+15c. Chunked writes (`Writer.Chunk_Tree_Nodes`,
+   `Encode_Chunk_Tree`, `Dataset_In.Chunk_Rank`/`Chunk_Dims`,
    `Groups.Create_Multi_File`, `struct hdf5_dataset_spec.chunk_rank`)
-   emit one chunk B-tree leaf (type 1, level 0) per chunked dataset.
-   `Chunk_Rank` is 0 for a contiguous dataset; otherwise it equals
-   `Rank` and every chunk dim is 1 .. its dataset dim and divides it
-   exactly, so all chunks share one byte size (1 .. `Max_Read_Chunk`)
-   and the grid holds 1 .. `Max_Write_Chunks` = 64 chunks — the
-   default v1 chunk B-tree capacity (2K entries, K=32). The node is
-   `24 + 64 * (key + 8) + key` bytes with `key = 8 + (Rank+1) * 8`
-   (2,096 .. 5,736), entries in row-major order carrying the logical
-   stored size (unfiltered/shuffle: the logical `Chunk_Bytes`),
-   zero filter mask, element origins, and stored-size prefix-sum
-   payload addresses; the trailing right key is the grid's right
-   edge (dataset dims, element size for the last dimension). The
-   caller's value is one logical row-major buffer; the writer
-   scatters rows into each chunk payload. Payload bytes equal the
-   contiguous form byte for byte once gathered. Non-dividing or zero
-   chunk dims, a chunk rank that differs from `Rank`, and a filter
-   on a contiguous dataset are `Bad_Layout`; over-64 grids and
-   chunks above 1 MiB are `Unsupported`.
+   emit a v1 chunk B-tree (type 1), packed leaves first and the root
+   last. `Chunk_Rank` is 0 for a contiguous dataset; otherwise it
+   equals `Rank` and every chunk dim is 1 .. its dataset dim. Edge
+   chunks are partial: the writer stores the full chunk shape, zeroes
+   the out-of-edge region, gathers only valid source elements, and
+   filters the full chunk. Chunk sizes are 1 .. `Max_Read_Chunk`;
+   `Max_Write_Chunks` = 5,000 is a *total* pool shared by every
+   chunked dataset through `Chunk_First`/`Chunk_Count`, and the
+   per-chunk stored sizes and payload addresses are global arrays.
+   A v1 node is `24 + 64 * (key + 8) + key` bytes with
+   `key = 8 + (Rank+1) * 8` (2,096 .. 5,736). Leaves hold at most 64
+   chunks, internal nodes at most 64 children, and the build is
+   deterministic bottom-up: parent entries duplicate the first key of
+   each child, and the terminator is the next chunk key (or, on the
+   last leaf, that leaf's last chunk origin with stored size 0 and
+   the element-size key). Sibling pointers are set per level; the
+   layout message points at the root, the last node in the block.
+   Entries carry the stored size (unfiltered/shuffle: the logical
+   chunk bytes; deflate: the measured compressed size), zero filter
+   mask, element origins, and stored-size prefix-sum payload
+   addresses. Non-positive chunk dims, a chunk dim above its dataset
+   dim, a chunk rank that differs from `Rank`, a filter on a
+   contiguous dataset, a pool slice past `Max_Write_Chunks`, or a
+   chunk above 1 MiB are `Bad_Layout`/`Unsupported`.
 15d. Filtered chunk writes (`Writer.Filter_Message_Size`,
    `Encode_Filter_Pipeline`, `Dataset_In.Chunk_Filter`/`Chunk_Level`,
    `Groups.Chunk_Value`, `struct hdf5_dataset_spec.chunk_filter`/
@@ -524,6 +533,19 @@ crate/GPR `hdf5_spot`.
     length bound. The C ABI is unchanged; `hdf5_read_attr` inherits
     shared-attribute resolution.
 
+24. Public API changes in v0.17.0: `Max_Write_Chunks` is a total
+    pool (5,000) rather than a per-dataset cap; `Max_Write_Meta` is
+    1 MiB and `Max_Write_Tree_Nodes` is 96. `Chunk_Store_Array` is
+    removed; `Chunk_First_Array` is added. `Multi_Layout` gains
+    global `Chunk_Stored`/`Chunk_Addr` arrays. `Dataset_Plan` gains
+    `Chunk_First`, `Chunk_Tree_Addr`, and `Chunk_Tree_Nodes`, and
+    loses its per-dataset `Chunk_Stored`/`Chunk_Addr` arrays.
+    `Plan_Multi_File` gains a `Chunk_First` parameter and takes the
+    global `Stored` array; `Encode_Chunk_Btree` becomes
+    `Encode_Chunk_Tree`; `Groups.Chunk_Value` takes `First` and the
+    global arrays; `Groups.Create_Dataset_File_From` is added for
+    pointer-streamed values. The C ABI is unchanged.
+
 18. Silver (absence of run-time errors) is the starting point, proven
     with `gnatprove --mode=silver --level=2 --checks-as-errors=on`.
     Proof is bounded (`--steps=20000`, `--ce-steps=1000`,
@@ -536,16 +558,21 @@ crate/GPR `hdf5_spot`.
     into phases and writes rows, not components.
     `scripts/prove.sh` additionally runs both analyses under a hard
     address-space cap. A check beyond the budget is unproved, never
-    a silently different result. Higher assurance levels are future
+    a silently different result. One encoder is a deliberate
+    boundary exception: `Writer.Encode_Chunk_Tree` is `SPARK_Mode =>
+    Off` with a proved Pre/Post contract, because its 5,000-chunk
+    node arithmetic exceeded the per-check budget; the tree geometry
+    and planner remain SPARK-On, and the encoder is covered by the
+    differential fixtures. Higher assurance levels are future
     milestones, not present claims.
 
 ## 4. Verification
 
 `alr build`, `scripts/prove.sh` (flow + Silver under a hard memory
 cap, logs in `proof/logs/`), AUnit suites via `alr test` (Superblock + Streaming +
-Symbol + Attributes + Writer + Chunked + Modern + Dense + Chunk_Index + Shared + Compact: 103 routines on synthetic structures
+Symbol + Attributes + Writer + Chunked + Modern + Dense + Chunk_Index + Shared + Compact: 105 routines on synthetic structures
 plus temp-file round trips), `gnatprove --mode=silver --level=2`
-(flow 582 checks, Silver 3,646 checks, zero unproved), and the E2E
+(flow 576 checks, Silver 3,541 checks, zero unproved), and the E2E
 oracle
 (`tests/e2e_oracle.sh`): dataset fixtures generated with `h5import`,
 attribute fixtures with `h5py` (`libver='earliest'` v1 headers and
@@ -558,7 +585,9 @@ attributes, a 100 KB huge attribute, soft links, and corrupted
 checksums), chunk-index fixtures for default multi-level v1 B-trees,
 paged Fixed Arrays, Extensible Arrays with secondary/paged blocks,
 v2 B-tree chunk indexes, partial edges, sparse fill values, and
-unfiltered chunks above 1 MiB, written files (single and multi) generated by the library
+unfiltered chunks above 1 MiB, writer scale-up fixtures (partial
+edges, a 4,995-chunk depth-3 tree, 2 MiB values), written files
+(single and multi) generated by the library
 itself and verified with `h5dump`/`h5ls`/`h5py` plus a byte-identical
 read-back through the reader, and the differential compat oracle
 (`tests/compat.sh`): Ada, C, and h5py producers crossed with our,

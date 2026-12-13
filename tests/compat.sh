@@ -490,5 +490,55 @@ else
   echo "skip: python3+h5py absent, compact/committed compat skipped"
 fi
 
+# ---- 11. writer scale-up: edges, depth 3, >1 MiB (v0.17.0) -------
+if python3 -c "import h5py" >/dev/null 2>&1; then
+  "$BIN/write_scaled" "$TMP/scaled.h5" || {
+    echo "FAIL scaled producer"
+    exit 1
+  }
+  for spec in "edge:(np.arange(1,26).reshape(5,5)).astype(np.int32)" \
+              "many:np.arange(4995,dtype=np.int32)" \
+              "big:(np.arange(524288,dtype=np.int64) % 65536).astype(np.int32)"; do
+    name=${spec%%:*}
+    expr=${spec#*:}
+    python3 -c "import h5py,numpy as np,sys; \
+a=h5py.File(sys.argv[1],'r')['$name'][...]; \
+w=$expr; \
+sys.stdout.buffer.write(a.tobytes()); \
+sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/scaled.h5"
+    if [ $? -eq 0 ]; then
+      ok "our writer/h5py agree $name"
+    else
+      no "our writer/h5py agree $name"
+    fi
+  done
+  if "$BIN/read_dataset" "$TMP/scaled.h5" /edge > "$TMP/edge.got" &&
+     python3 -c "import h5py,sys; sys.stdout.buffer.write(h5py.File(sys.argv[1],'r')['edge'][...].tobytes())" \
+       "$TMP/scaled.h5" > "$TMP/edge.want" &&
+     cmp -s "$TMP/edge.got" "$TMP/edge.want"; then
+    ok "our reader agrees on partial-edge chunks"
+  else
+    no "our reader agrees on partial-edge chunks"
+  fi
+  if h5dump -pH "$TMP/scaled.h5" 2>/dev/null | grep -q "CHUNKED ( 1 )"; then
+    ok "h5dump reads the depth-3 chunk tree"
+  else
+    no "h5dump reads the depth-3 chunk tree"
+  fi
+  if "$BIN/e2e_c_large" "$TMP/c_large.h5" >/dev/null; then
+    python3 -c "import h5py,numpy as np,sys; \
+a=h5py.File(sys.argv[1],'r')['d'][...]; \
+w=(np.arange(524288) % 65536).astype(np.int32); \
+sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/c_large.h5"
+    if [ $? -eq 0 ]; then
+      ok "C API 2 MiB contiguous value"
+    else
+      no "C API 2 MiB contiguous value"
+    fi
+  else
+    no "C API 2 MiB contiguous value"
+  fi
+fi
+
 echo "compat: $pass passed, $fail failed"
 exit "$fail"

@@ -44,19 +44,25 @@ package Hdf5_Spot.Writer is
    Max_Write_Groups : constant Positive := 8;
    Max_Write_Datasets : constant Positive := 8;
    Max_Write_Path : constant Positive := 256;
-   --  Metadata budget. Chunked datasets add one chunk B-tree node
-   --  each (up to 5,736 bytes at rank 8), so eight chunked datasets
-   --  need about 46 KiB of nodes alone. The image stays a fixed
-   --  buffer; only the bound moved.
-   Max_Write_Meta : constant Positive := 65_536;
+   --  Metadata budget. A multi-level chunk B-tree can need up to 82
+   --  nodes for one 5,000-chunk rank-8 dataset (about 470 KiB), so
+   --  the image moves to 1 MiB. The budget is shared by every object
+   --  in the file; the planner refuses a combination that does not
+   --  fit.
+   Max_Write_Meta : constant Positive := 1_048_576;
 
-   --  Chunked-write subset (v0.9.0). Chunk dims divide their dataset
-   --  dims exactly, so every chunk has the same byte size (the
-   --  reader's exact-division rule). One leaf B-tree node holds at
-   --  most Max_Write_Chunks entries: a default v1 chunk B-tree node
-   --  is 2K entries with K=32.
-   Max_Write_Chunks : constant Positive := 64;
+   --  Chunked-write subset (v0.17.0). Chunk dims need only be at
+   --  most their dataset dim, so edge chunks are partial; the writer
+   --  stores the full chunk shape with the out-of-edge region zeroed.
+   --  Max_Write_Chunks is a *total* budget across the file, shared by
+   --  every chunked dataset through Chunk_First/Chunk_Count. A v1
+   --  chunk B-tree node holds 2K entries with K=32.
+   Max_Write_Chunks : constant Positive := 5_000;
    Chunk_Btree_K    : constant Positive := 32;
+
+   --  Bound on the nodes in one chunk B-tree built from at most
+   --  Max_Write_Chunks entries: 79 leaves + 2 level-1 nodes + root.
+   Max_Write_Tree_Nodes : constant Positive := 96;
 
    --  Chunk filter selection (v0.10.0), mirroring libhdf5's filter
    --  pipeline. Shuffle is applied before deflate; readers reverse
@@ -75,8 +81,12 @@ package Hdf5_Spot.Writer is
      array (Positive range 1 .. Max_Write_Chunks) of Natural;
    type Chunk_Offset_Array is
      array (Positive range 1 .. Max_Write_Chunks) of File_Offset;
-   type Chunk_Store_Array is
-     array (Positive range 1 .. Max_Write_Datasets) of Chunk_Size_Array;
+
+   --  First global chunk slot of each requested dataset (0 for a
+   --  contiguous dataset). The slices are assigned in request order
+   --  and travel with the dataset plan through the sort.
+   type Chunk_First_Array is
+     array (Positive range 1 .. Max_Write_Datasets) of Natural;
 
    --  Attribute subset written with the file (creation-time only;
    --  in-place append is a later milestone). Scalar little-endian
@@ -316,12 +326,13 @@ package Hdf5_Spot.Writer is
       Chunk_Rank       : Natural;
       Chunk_Dims       : Dim_Array;
       Chunk_Count      : Natural;
+      Chunk_First      : Natural;
       Chunk_Bytes      : Natural;
       Chunk_Filter     : Filter_Kind;
       Chunk_Level      : Natural;
-      Chunk_Stored     : Chunk_Size_Array;
-      Chunk_Addr       : Chunk_Offset_Array;
       Elem_Size        : Natural;
+      Chunk_Tree_Addr  : File_Offset;
+      Chunk_Tree_Nodes : Natural;
       Chunk_Btree_Addr : File_Offset;
       N_Attrs     : Natural;
       Attr_Idx    : Attr_Index_Array;
@@ -335,6 +346,8 @@ package Hdf5_Spot.Writer is
       Groups     : Group_Plan_Array;
       N_Datasets : Natural;
       Datasets   : Dataset_Plan_Array;
+      Chunk_Stored : Chunk_Size_Array;
+      Chunk_Addr : Chunk_Offset_Array;
       Eof_At     : File_Offset;
       Meta_End   : File_Offset;
    end record;
@@ -364,7 +377,8 @@ package Hdf5_Spot.Writer is
       Datasets   : Dataset_In_Array;
       N_Attrs    : Natural;
       Attrs      : Attr_In_Array;
-      Stored     : Chunk_Store_Array;
+      Stored     : Chunk_Size_Array;
+      Chunk_First : Chunk_First_Array;
       Layout     : out Multi_Layout;
       Error      : out Error_Kind);
 
@@ -431,17 +445,33 @@ package Hdf5_Spot.Writer is
      Pre => Rank in 1 .. Max_Dims,
      Post => Chunk_Btree_Size'Result in 2_096 .. 5_736;
 
-   --  Encode one v1 chunk B-tree leaf (TREE, type 1, level 0) with
-   --  Chunk_Count entries in row-major order. Each entry carries its
-   --  stored (post-filter) size, zero filter mask, its element
-   --  origin, and the planned payload address. Unfiltered datasets
-   --  pass the logical size and back-to-back addresses; deflate may
-   --  store more than the logical size, so Stored is bounded by
-   --  Max_Stored_Chunk. The trailing right key is the dataset's right
-   --  edge (Dims for every data dimension, Elem_Size for the element
-   --  dimension), the libhdf5 node-creation rule. Unused entries and
-   --  the tail stay zero.
-   procedure Encode_Chunk_Btree
+   --  Number of levels and nodes in a v1 chunk B-tree built from
+   --  Count chunks: leaves are packed full (2K entries), internal
+   --  nodes hold 2K children, and the last level is the root.
+   function Chunk_Tree_Levels (Count : Natural) return Natural
+   with
+     Pre => Count in 1 .. Max_Write_Chunks,
+     Post => Chunk_Tree_Levels'Result in 1 .. 3;
+
+   function Chunk_Tree_Nodes (Count : Natural) return Natural
+   with
+     Pre => Count in 1 .. Max_Write_Chunks,
+     Post => Chunk_Tree_Nodes'Result in 1 .. Max_Write_Tree_Nodes;
+
+   function Chunk_Tree_Bytes (Rank : Natural; Count : Natural) return Natural
+   with
+     Pre => Rank in 1 .. Max_Dims
+       and then Count in 1 .. Max_Write_Chunks,
+     Post => Chunk_Tree_Bytes'Result in 2_096 .. Max_Write_Meta;
+
+   --  Encode one v1 chunk B-tree (TREE, type 1) covering
+   --  Count chunks from the global slices Stored/Addrs starting at
+   --  First. Leaves are packed full, internal nodes duplicate the
+   --  first key of each child, the terminator is the next chunk key
+   --  (or the dataset edge on the last leaf), and the root is the
+   --  last node in the block. Base is the block's file address; the
+   --  planner places the root at Base + (Nodes-1)*Node_Size.
+   procedure Encode_Chunk_Tree
      (Buf         : in out Byte_Buffer;
       Last        : in out Natural;
       Rank        : Natural;
@@ -450,11 +480,19 @@ package Hdf5_Spot.Writer is
       Chunk_Count : Natural;
       Stored      : Chunk_Size_Array;
       Addrs       : Chunk_Offset_Array;
+      Chunk_First : Natural;
+      Base        : File_Offset;
+      Nodes       : Natural;
       Elem_Size   : Natural;
       Error       : out Error_Kind)
    with
+     SPARK_Mode => Off,
      Pre => Rank in 1 .. Max_Dims
        and then Chunk_Count in 1 .. Max_Write_Chunks
+       and then Chunk_First in 1 .. Max_Write_Chunks
+       and then Chunk_First + Chunk_Count - 1 <= Max_Write_Chunks
+       and then Nodes = Chunk_Tree_Nodes (Chunk_Count)
+       and then Nodes * Chunk_Btree_Size (Rank) <= Max_Write_Meta
        and then Elem_Size in 1 | 2 | 4 | 8
        and then Last <= Buf'Last
        and then (Buf'First = 1 or else Last >= Buf'First - 1)

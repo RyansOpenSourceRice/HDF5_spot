@@ -5,6 +5,70 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-12
+
+### Added
+
+- Partial-edge chunk writes. Chunk dimensions only need to be at most
+  the dataset dimension; the writer stores the full chunk shape,
+  zero-fills the out-of-edge region, gathers only valid source
+  elements, and filters the full chunk. Reads through h5py, h5dump,
+  and our reader agree for unfiltered and deflate edges.
+- Multi-leaf and deeper v1 chunk B-trees. A deterministic bottom-up
+  builder packs full 64-entry leaves, duplicates each child's first
+  key into its parent, uses the next chunk key (or the last chunk
+  origin for the final leaf) as the terminator, sets sibling pointers,
+  and points the layout message at the root. Depth 3 is exercised at
+  5,000 chunks.
+- One global chunk pool: `Max_Write_Chunks` = 5,000 total across the
+  file, per-dataset `Chunk_First`/`Chunk_Count`, and global
+  `Chunk_Stored`/`Chunk_Addr` arrays. `Max_Write_Meta` grows to 1 MiB
+  and `Max_Write_Tree_Nodes` = 96 bounds one tree.
+- Values above 1 MiB. Contiguous values stream from the caller
+  pointer in `Max_Read_Chunk` segments; chunked totals grow with the
+  chunk pool. `Groups.Create_Dataset_File_From` and the C
+  `hdf5_write_dataset_file` path stream without a 1 MiB copy.
+- `examples/write_scaled` (partial edge, 4,995-chunk depth-3 tree, and
+  a 2 MiB contiguous value), `tests/e2e_c_large.c`, AUnit tree
+  geometry and 100-chunk encoding cases, and E2E/compat scale-up
+  checks against h5py and h5dump.
+
+### Changed
+
+- `Max_Write_Chunks` is a total budget, not a per-dataset cap;
+  `Chunk_Store_Array` is removed and `Chunk_First_Array` is added.
+- `Multi_Layout` carries the global `Chunk_Stored`/`Chunk_Addr`;
+  `Dataset_Plan` carries `Chunk_First`, `Chunk_Tree_Addr`, and
+  `Chunk_Tree_Nodes`.
+- `Plan_Multi_File` takes `Chunk_First` and the global `Stored`;
+  `Encode_Chunk_Btree` becomes `Encode_Chunk_Tree`; `Chunk_Value`
+  takes `First` and the global arrays.
+- `Groups.Create_Dataset_File` keeps its buffer form and delegates to
+  the new pointer form.
+- `hdf5_write_dataset_file` no longer copies into a 1 MiB buffer.
+- `Writer.Encode_Chunk_Tree` is `SPARK_Mode => Off` with a Pre/Post
+  contract; the tree geometry and planner stay SPARK-On. The encoder
+  is covered by the 100/4,995-chunk, edge, filter, and h5py/h5dump
+  fixtures.
+
+### Verification
+
+- AUnit 105/105; E2E oracle 150/150; differential compat 101/101.
+- Proof: flow 576 checks, Silver 3,541 checks, zero unproved,
+  project-scoped peak engine RSS 2,535 MiB under the 6 GiB per-tool
+  cap.
+
+### Out of scope
+
+- More than 5,000 total chunks, more than 8 datasets, more than 8
+  links per group, and group-count growth (multi-SNOD group B-trees)
+  remain later milestones.
+- Continuation-block emission for headers, true per-chunk streaming
+  (a chunk is still gathered into a bounded buffer), more than 1 MiB
+  per chunk, dense/fractal-heap writes, and filtered-heap writes.
+- Edge padding uses the default zero fill; non-default fill values are
+  not written.
+
 ## [0.16.0] - 2026-12-12
 
 ### Added

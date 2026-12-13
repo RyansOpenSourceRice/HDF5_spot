@@ -611,7 +611,47 @@ package body Hdf5_Spot.Writer is
       return 24 + (2 * Chunk_Btree_K) * (Key + 8) + Key;
    end Chunk_Btree_Size;
 
-   procedure Encode_Chunk_Btree
+   function Chunk_Tree_Levels (Count : Natural) return Natural
+   is
+      Two_K : constant Natural := 2 * Chunk_Btree_K;
+   begin
+      if Count <= Two_K then
+         return 1;
+      elsif Count <= Two_K * Two_K then
+         return 2;
+      else
+         return 3;
+      end if;
+   end Chunk_Tree_Levels;
+
+   function Chunk_Tree_Nodes (Count : Natural) return Natural
+   is
+      Two_K  : constant Natural := 2 * Chunk_Btree_K;
+      Leaves : constant Natural := (Count + Two_K - 1) / Two_K;
+   begin
+      pragma Assert (Leaves <= 79);
+      if Count <= Two_K then
+         return 1;
+      elsif Count <= Two_K * Two_K then
+         return Leaves + 1;
+      else
+         return Leaves + 3;
+      end if;
+   end Chunk_Tree_Nodes;
+
+   function Chunk_Tree_Bytes (Rank : Natural; Count : Natural) return Natural
+   is
+      Nodes : constant Natural := Chunk_Tree_Nodes (Count);
+      Node  : constant Natural := Chunk_Btree_Size (Rank);
+   begin
+      return Nodes * Node;
+   end Chunk_Tree_Bytes;
+
+   --  Encode one v1 chunk B-tree block. Leaves are packed full; each
+   --  internal node duplicates the first key of its children and
+   --  takes its terminator from the last child. The block is laid
+   --  out leaves first, then each parent level, with the root last.
+   procedure Encode_Chunk_Tree
      (Buf         : in out Byte_Buffer;
       Last        : in out Natural;
       Rank        : Natural;
@@ -620,18 +660,211 @@ package body Hdf5_Spot.Writer is
       Chunk_Count : Natural;
       Stored      : Chunk_Size_Array;
       Addrs       : Chunk_Offset_Array;
+      Chunk_First : Natural;
+      Base        : File_Offset;
+      Nodes       : Natural;
       Elem_Size   : Natural;
       Error       : out Error_Kind)
    is
-      Node_Sz  : Natural;
-      Key_Sz   : Natural;
-      Entry_Sz : Natural;
-      Start    : Natural;
-      --  Relative write cursor inside the node; the largest node is
-      --  5,736 bytes, so this subtype bounds every index sum.
-      Off      : Natural range 0 .. 6_000;
-      Origin   : Dim_Array := [others => 0];
-      Child    : File_Offset;
+      pragma SPARK_Mode (Off);
+      Two_K    : constant Natural := 2 * Chunk_Btree_K;
+      subtype Node_Width is Natural range 2_096 .. 5_736;
+      subtype Key_Width is Natural range 16 .. 80;
+      subtype Entry_Width is Natural range 24 .. 88;
+      Node_Sz  : constant Node_Width := Chunk_Btree_Size (Rank);
+      Key_Sz   : constant Key_Width := 8 + (Rank + 1) * 8;
+      Entry_Sz : constant Entry_Width := Key_Sz + 8;
+      type Key_Array is array (Positive range 1 .. 9) of Unsigned_64;
+      type Node_Rec is record
+         Level        : Natural;
+         Used         : Natural;
+         First        : Natural;
+         Chunks       : Natural;
+         First_Origin : Key_Array;
+         First_Stored : Unsigned_32;
+         End_Origin   : Key_Array;
+         End_Stored   : Unsigned_32;
+         End_Edge     : Boolean;
+         First_Child  : Natural;
+      end record;
+      type Node_Array is
+        array (Positive range 1 .. Max_Write_Tree_Nodes) of Node_Rec;
+      NRec      : Node_Array :=
+        [others => (Level => 0, Used => 0, First => 0, Chunks => 0,
+                    First_Origin => [others => 0], First_Stored => 0,
+                    End_Origin => [others => 0], End_Stored => 0,
+                    End_Edge => False, First_Child => 0)];
+      O         : Key_Array := [others => 0];
+      Last_O    : Key_Array := [others => 0];
+      Node      : Byte_Buffer (1 .. 5_736) := [others => 0];
+      Start     : Natural;
+      Cidx      : Natural;
+      Idx       : Natural := 0;
+      Used      : Natural;
+      L0        : Natural;
+      Level     : Natural := 1;
+      Prev_First : Natural := 1;
+      Prev_Count : Natural;
+      Level_N   : Natural;
+      New_First : Natural;
+      J         : Natural;
+      Child     : Natural;
+      Last_Child : Natural;
+
+      function Node_Addr (I : Natural) return File_Offset is
+        (Base + File_Offset ((I - 1) * Node_Sz))
+      with Pre => I in 1 .. Max_Write_Tree_Nodes;
+
+      procedure Put_Key
+        (Pos    : Natural;
+         S      : Unsigned_32;
+         Origin : Key_Array;
+         Edge   : Boolean)
+      with
+        Pre => Pos >= 1
+          and then Pos <= 5_736 - Key_Sz + 1
+      is
+      begin
+         Put_U32_LE (Node, Buffer_Index (Pos), S);
+         Put_U32_LE (Node, Buffer_Index (Pos + 4), 0);
+         for D in 1 .. Rank loop
+            pragma Loop_Invariant (Pos + 8 + (D - 1) * 8 + 7 <= 5_736);
+            Put_U64_LE
+              (Node, Buffer_Index (Pos + 8 + (D - 1) * 8), Origin (D));
+         end loop;
+         Put_U64_LE
+           (Node, Buffer_Index (Pos + 8 + Rank * 8),
+            (if Edge then Unsigned_64 (Elem_Size) else 0));
+      end Put_Key;
+
+      procedure Advance
+        (P  : in out Key_Array;
+         CD : Dim_Array;
+         DM : Dim_Array)
+      is
+         D : Natural := Rank;
+      begin
+         loop
+            pragma Loop_Invariant (D in 1 .. Rank);
+            pragma Loop_Variant (Decreases => D);
+            P (D) := P (D) + CD (D);
+            if P (D) < DM (D) then
+               return;
+            end if;
+            P (D) := 0;
+            exit when D = 1;
+            D := D - 1;
+         end loop;
+      end Advance;
+
+      procedure Emit_Node
+        (Start_Pos   : Natural;
+         I           : Natural;
+         Level_Val   : Natural;
+         Used_Val    : Natural;
+         Left_Addr   : File_Offset;
+         Right_Addr  : File_Offset;
+         Is_Leaf     : Boolean;
+         Child_First : Natural;
+         First_Chunk : Natural;
+         Chunk_N     : Natural;
+         Next_Exists : Boolean;
+         Next_Stored : Unsigned_32)
+      with
+        Pre => Start_Pos in 1 .. Buf'Last - Node_Sz + 1
+          and then I in 1 .. Nodes
+          and then Used_Val in 1 .. 64
+          and then First_Chunk + Chunk_N - 1 <= Chunk_Count
+      is
+         Pos   : Natural;
+         C2    : Natural;
+         St    : Unsigned_32;
+         Lch   : Natural;
+         Last_Child : Natural;
+         First_O : Key_Array;
+         First_S : Unsigned_32;
+         E_Orig : Key_Array;
+         E_Stor : Unsigned_32;
+         E_Edge : Boolean;
+      begin
+         for B in 1 .. Node_Sz loop
+            pragma Loop_Invariant (B <= 5_736);
+            Node (Buffer_Index (B)) := 0;
+         end loop;
+         Node (1) := 16#54#;
+         Node (2) := 16#52#;
+         Node (3) := 16#45#;
+         Node (4) := 16#45#;
+         Node (5) := 1;
+         Node (6) := Unsigned_8 (Level_Val);
+         Put_U16_LE (Node, 7, Unsigned_16 (Used_Val));
+         Put_U64_LE (Node, 9, Unsigned_64 (Left_Addr));
+         Put_U64_LE (Node, 17, Unsigned_64 (Right_Addr));
+
+         if Is_Leaf then
+            First_O := O;
+            First_S := Unsigned_32
+              (Stored (Chunk_First + First_Chunk - 1));
+            for E in 0 .. Used_Val - 1 loop
+               pragma Loop_Invariant (O (1) <= Dims (1));
+               pragma Loop_Invariant (First_Chunk + E <= Chunk_Count);
+               C2 := First_Chunk + E;
+               Pos := 25 + E * Entry_Sz;
+               St := Unsigned_32 (Stored (Chunk_First + C2 - 1));
+               Put_Key (Pos, St, O, False);
+               pragma Assert (Pos + Key_Sz + 7 <= 5_736);
+               Put_U64_LE
+                 (Node, Buffer_Index (Pos + Key_Sz),
+                  Unsigned_64 (Addrs (Chunk_First + C2 - 1)));
+               Last_O := O;
+               Advance (O, Chunk_Dims, Dims);
+            end loop;
+            if Next_Exists then
+               E_Orig := O;
+               E_Stor := Next_Stored;
+               E_Edge := False;
+            else
+               E_Orig := Last_O;
+               E_Stor := 0;
+               E_Edge := True;
+            end if;
+         else
+            First_O := NRec (Child_First).First_Origin;
+            First_S := NRec (Child_First).First_Stored;
+            for E in 0 .. Used_Val - 1 loop
+               Lch := Child_First + E;
+               Pos := 25 + E * Entry_Sz;
+               Put_Key
+                 (Pos, NRec (Lch).First_Stored,
+                  NRec (Lch).First_Origin, False);
+               pragma Assert (Pos + Key_Sz + 7 <= 5_736);
+               Put_U64_LE
+                 (Node, Buffer_Index (Pos + Key_Sz),
+                  Unsigned_64 (Node_Addr (Lch)));
+            end loop;
+            Last_Child := Child_First + Used_Val - 1;
+            E_Orig := NRec (Last_Child).End_Origin;
+            E_Stor := NRec (Last_Child).End_Stored;
+            E_Edge := NRec (Last_Child).End_Edge;
+         end if;
+
+         Pos := 25 + Used_Val * Entry_Sz;
+         Put_Key (Pos, E_Stor, E_Orig, E_Edge);
+         NRec (I) :=
+           (Level => Level_Val, Used => Used_Val,
+            First => First_Chunk, Chunks => Chunk_N,
+            First_Origin => First_O, First_Stored => First_S,
+            End_Origin => E_Orig, End_Stored => E_Stor,
+            End_Edge => E_Edge,
+            First_Child => (if Is_Leaf then 0 else Child_First));
+
+         for B in 0 .. Node_Sz - 1 loop
+            pragma Loop_Invariant (Start_Pos + B <= Buf'Last);
+            Buf (Buffer_Index (Start_Pos + B)) :=
+              Node (Buffer_Index (B + 1));
+         end loop;
+      end Emit_Node;
+
    begin
       Error := Bad_Layout;
       if Rank not in 1 .. Max_Dims then
@@ -640,120 +873,106 @@ package body Hdf5_Spot.Writer is
       if Chunk_Count not in 1 .. Max_Write_Chunks then
          return;
       end if;
+      if Chunk_First not in 1 .. Max_Write_Chunks
+        or else Chunk_First + Chunk_Count - 1 > Max_Write_Chunks
+      then
+         return;
+      end if;
       if Elem_Size not in 1 | 2 | 4 | 8 then
+         return;
+      end if;
+      if Nodes /= Chunk_Tree_Nodes (Chunk_Count) then
+         return;
+      end if;
+      if File_Offset (Last) /= Base then
+         Error := Bad_Offset;
+         return;
+      end if;
+      if Natural (Base) > Natural'Last - Nodes * Node_Sz then
+         Error := Bad_Offset;
+         return;
+      end if;
+      if Natural (Base) + Nodes * Node_Sz > Buf'Length then
+         Error := No_Space;
          return;
       end if;
       for D in 1 .. Rank loop
          if Dims (D) = 0
            or else Chunk_Dims (D) = 0
            or else Chunk_Dims (D) > Dims (D)
-           or else Dims (D) mod Chunk_Dims (D) /= 0
          then
             return;
          end if;
       end loop;
-      Node_Sz := Chunk_Btree_Size (Rank);
-      Error := No_Space;
-      if Node_Sz > Buf'Length or else Last > Buf'Last - Node_Sz then
-         return;
-      end if;
-      if Last + 1 < Buf'First then
-         Error := Bad_Offset;
-         return;
-      end if;
 
-      Start := Last + 1;
-      for I in 0 .. Node_Sz - 1 loop
-         pragma Loop_Invariant (Start + I <= Buf'Last);
-         Buf (Buffer_Index (Start + I)) := 0;
-      end loop;
-      Buf (Buffer_Index (Start)) := 16#54#;
-      Buf (Buffer_Index (Start + 1)) := 16#52#;
-      Buf (Buffer_Index (Start + 2)) := 16#45#;
-      Buf (Buffer_Index (Start + 3)) := 16#45#;
-      Buf (Buffer_Index (Start + 4)) := 1;
-      Buf (Buffer_Index (Start + 5)) := 0;
-      Put_U16_LE (Buf, Buffer_Index (Start + 6), Unsigned_16 (Chunk_Count));
-      Put_U64_LE (Buf, Buffer_Index (Start + 8), Unsigned_64'Last);
-      Put_U64_LE (Buf, Buffer_Index (Start + 16), Unsigned_64'Last);
-
-      Key_Sz := 8 + (Rank + 1) * 8;
-      Entry_Sz := Key_Sz + 8;
-      if Node_Sz < Entry_Sz + Key_Sz then
-         Error := Bad_Layout;
-         return;
-      end if;
-      Off := 24;
-      for E in 0 .. Chunk_Count - 1 loop
-         pragma Loop_Invariant (Off in 24 .. Node_Sz);
-         pragma Loop_Invariant (Start + Node_Sz - 1 <= Buf'Last);
-         --  A size-formula mismatch becomes an error, never a
-         --  write past the node.
-         if Off > Node_Sz - Entry_Sz then
-            Error := Bad_Layout;
+      L0 := (Chunk_Count + Two_K - 1) / Two_K;
+      Cidx := 1;
+      while Cidx <= Chunk_Count loop
+         pragma Loop_Invariant (Cidx in 1 .. Chunk_Count + 1);
+         pragma Loop_Invariant (Idx < L0);
+         Used := Natural'Min (Two_K, Chunk_Count - Cidx + 1);
+         Idx := Idx + 1;
+         Start := Natural (Base) + (Idx - 1) * Node_Sz + 1;
+         if Start > Buf'Last - Node_Sz + 1 then
+            Error := No_Space;
             return;
          end if;
-         declare
-            S : constant Natural := Stored (E + 1);
-         begin
-            if S = 0 or else S > Max_Stored_Chunk then
-               Error := Bad_Layout;
-               return;
-            end if;
-            Put_U32_LE
-              (Buf, Buffer_Index (Start + Off), Unsigned_32 (S));
-         end;
-         Put_U32_LE (Buf, Buffer_Index (Start + Off + 4), 0);
-         for D in 1 .. Rank loop
-            Put_U64_LE
-              (Buf, Buffer_Index (Start + Off + 8 + (D - 1) * 8),
-               Origin (D));
-         end loop;
-         Put_U64_LE
-           (Buf, Buffer_Index (Start + Off + 8 + Rank * 8), 0);
-         --  Payload addresses are precomputed by the planner as
-         --  prefix sums of the stored sizes (they differ when
-         --  deflate compresses or expands a chunk).
-         Child := Addrs (E + 1);
-         Put_U64_LE (Buf, Buffer_Index (Start + Off + Key_Sz), Child);
-         --  Row-major odometer: advance the last dimension first.
-         declare
-            D : Natural := Rank;
-         begin
-            loop
-               pragma Loop_Invariant (D in 1 .. Rank);
-               Origin (D) := Origin (D) + Chunk_Dims (D);
-               if Origin (D) < Dims (D) then
-                  exit;
-               end if;
-               Origin (D) := 0;
-               exit when D = 1;
-               D := D - 1;
-            end loop;
-         end;
-         Off := Off + Entry_Sz;
+         Emit_Node
+           (Start, Idx, 0, Used,
+            (if Idx = 1 then Unsigned_64'Last else Node_Addr (Idx - 1)),
+            (if Idx = L0 then Unsigned_64'Last else Node_Addr (Idx + 1)),
+            True, 1, Cidx, Used,
+            Cidx + Used <= Chunk_Count,
+            (if Cidx + Used <= Chunk_Count then
+                Unsigned_32
+                  (Stored (Chunk_First + (Cidx + Used) - 1))
+             else 0));
+         Cidx := Cidx + Used;
       end loop;
 
-      --  Right key: the node's right edge (libhdf5's node-creation
-      --  rule, scaled origin plus one chunk, written in elements).
-      if Off > Node_Sz - Key_Sz then
+      Prev_Count := L0;
+      while Prev_Count > 1 loop
+         pragma Loop_Invariant (Prev_Count in 1 .. L0);
+         pragma Loop_Invariant (Level <= 3);
+         pragma Loop_Variant (Decreases => Prev_Count);
+         Level_N := (Prev_Count + Two_K - 1) / Two_K;
+         New_First := Idx + 1;
+         J := 0;
+         for K in 0 .. Level_N - 1 loop
+            Used := Natural'Min (Two_K, Prev_Count - J);
+            Idx := Idx + 1;
+            Child := Prev_First + J;
+            Last_Child := Child + Used - 1;
+            Start := Natural (Base) + (Idx - 1) * Node_Sz + 1;
+            if Start > Buf'Last - Node_Sz + 1 then
+               Error := No_Space;
+               return;
+            end if;
+            Emit_Node
+              (Start, Idx, Level, Used,
+               (if Idx = New_First then Unsigned_64'Last
+                else Node_Addr (Idx - 1)),
+               (if Idx = New_First + Level_N - 1 then Unsigned_64'Last
+                else Node_Addr (Idx + 1)),
+               False, Child,
+               NRec (Child).First,
+               NRec (Last_Child).First + NRec (Last_Child).Chunks
+                 - NRec (Child).First,
+               False, 0);
+            J := J + Used;
+         end loop;
+         Prev_First := New_First;
+         Prev_Count := Level_N;
+         Level := Level + 1;
+      end loop;
+
+      if Idx /= Nodes then
          Error := Bad_Layout;
          return;
       end if;
-      Put_U32_LE (Buf, Buffer_Index (Start + Off), 0);
-      Put_U32_LE (Buf, Buffer_Index (Start + Off + 4), 0);
-      for D in 1 .. Rank loop
-         Put_U64_LE
-           (Buf, Buffer_Index (Start + Off + 8 + (D - 1) * 8),
-            Dims (D));
-      end loop;
-      Put_U64_LE
-        (Buf, Buffer_Index (Start + Off + 8 + Rank * 8),
-         Unsigned_64 (Elem_Size));
-
-      Last := Start + Node_Sz - 1;
+      Last := Natural (Base) + Nodes * Node_Sz;
       Error := None;
-   end Encode_Chunk_Btree;
+   end Encode_Chunk_Tree;
 
    function Attribute_Message_Size (A : Attr_In) return Natural
    is
@@ -1418,6 +1637,7 @@ package body Hdf5_Spot.Writer is
       Chunk_Dims : Dim_Array;
       Chunk_Filter : Filter_Kind;
       Chunk_Level  : Natural range 0 .. 9;
+      Chunk_First  : Natural;
    end record;
 
    type Plan_Dataset_Array is
@@ -1477,7 +1697,7 @@ package body Hdf5_Spot.Writer is
       HdrN   : Node_Size_Array;
       ChunkN : Chunk_Count_Array;
       ChunkB : Chunk_Length_Array;
-      Store  : Chunk_Store_Array;
+      Store  : Chunk_Size_Array;
       GrpHdrN : Group_Header_Array;
       AGIdx  : Attr_Row_Array_G;
       AGCount : Attr_Count_Array_G;
@@ -1645,7 +1865,7 @@ package body Hdf5_Spot.Writer is
                      DM : constant Unsigned_64 := Datasets (I).Dims (D);
                   begin
                      if CD = 0 or else CD > DM
-                       or else DM mod CD /= 0
+                       or else DM > Unsigned_64'Last - CD + 1
                      then
                         return;
                      end if;
@@ -1655,7 +1875,7 @@ package body Hdf5_Spot.Writer is
                      end if;
                      CE := CE * CD;
                      declare
-                        G : constant Unsigned_64 := DM / CD;
+                        G : constant Unsigned_64 := (DM + CD - 1) / CD;
                      begin
                         if G = 0
                           or else G > Unsigned_64 (Max_Write_Chunks)
@@ -1687,10 +1907,7 @@ package body Hdf5_Spot.Writer is
                      Error := Unsupported;
                      return;
                   end if;
-                  if NC = 0
-                    or else CB > Unsigned_64'Last / NC
-                    or else CB * NC /= Datasets (I).Data_Len
-                  then
+                  if NC = 0 then
                      return;
                   end if;
                end;
@@ -1966,7 +2183,8 @@ package body Hdf5_Spot.Writer is
             Chunk_Rank => Datasets (I).Chunk_Rank,
             Chunk_Dims => Datasets (I).Chunk_Dims,
             Chunk_Filter => Datasets (I).Chunk_Filter,
-            Chunk_Level  => Datasets (I).Chunk_Level);
+            Chunk_Level  => Datasets (I).Chunk_Level,
+            Chunk_First  => 0);
       end loop;
 
       Ok := True;
@@ -1977,7 +2195,6 @@ package body Hdf5_Spot.Writer is
    procedure Sort_Multi_Tables (S : in out Multi_Plan_State) is
       TmpG : Plan_Group;
       TmpD : Plan_Dataset;
-      TmpS : Chunk_Size_Array;
    begin
       for I in 1 .. S.NG loop
          for J in 1 .. S.NG loop
@@ -2000,9 +2217,6 @@ package body Hdf5_Spot.Writer is
                TmpD := S.DTab (I);
                S.DTab (I) := S.DTab (J);
                S.DTab (J) := TmpD;
-               TmpS := S.Store (I);
-               S.Store (I) := S.Store (J);
-               S.Store (J) := TmpS;
             end if;
          end loop;
       end loop;
@@ -2241,7 +2455,7 @@ package body Hdf5_Spot.Writer is
                         DM : constant Unsigned_64 := S.DTab (D).Dims (K);
                      begin
                         if CD = 0 or else CD > DM
-                          or else DM mod CD /= 0
+                          or else DM > Unsigned_64'Last - CD + 1
                         then
                            Error := Bad_Layout;
                            return;
@@ -2252,7 +2466,8 @@ package body Hdf5_Spot.Writer is
                         end if;
                         CE := CE * CD;
                         declare
-                           G : constant Unsigned_64 := DM / CD;
+                           G : constant Unsigned_64 :=
+                             (DM + CD - 1) / CD;
                         begin
                            if G = 0
                              or else NC > Unsigned_64 (Max_Write_Chunks) / G
@@ -2529,31 +2744,50 @@ package body Hdf5_Spot.Writer is
          S.Layout.Datasets (D).Chunk_Rank := S.DTab (D).Chunk_Rank;
          S.Layout.Datasets (D).Chunk_Dims := S.DTab (D).Chunk_Dims;
          S.Layout.Datasets (D).Chunk_Count := S.ChunkN (D);
+         S.Layout.Datasets (D).Chunk_First := S.DTab (D).Chunk_First;
          S.Layout.Datasets (D).Chunk_Bytes := S.ChunkB (D);
          S.Layout.Datasets (D).Chunk_Filter := S.DTab (D).Chunk_Filter;
          S.Layout.Datasets (D).Chunk_Level := S.DTab (D).Chunk_Level;
          S.Layout.Datasets (D).Elem_Size := S.DTab (D).D_Size;
+         S.Layout.Datasets (D).Chunk_Tree_Addr := 0;
+         S.Layout.Datasets (D).Chunk_Tree_Nodes := 0;
          S.Layout.Datasets (D).Chunk_Btree_Addr := 0;
          S.Layout.Datasets (D).N_Attrs := S.ADCount (D);
          S.Layout.Datasets (D).Attr_Idx := S.ADIdx (D);
       end loop;
-      --  One chunk B-tree leaf per chunked dataset, after every
-      --  dataset header and before the payloads.
+      --  Chunk B-tree blocks, after every dataset header and before
+      --  the payloads. Leaves come first in the block; the layout
+      --  message points at the root, the last node.
       for D in 1 .. S.Num_D loop
          if S.DTab (D).Chunk_Rank /= 0 then
-            if S.DTab (D).Rank not in 1 .. Max_Dims then
+            if S.DTab (D).Rank not in 1 .. Max_Dims
+              or else S.ChunkN (D) not in 1 .. Max_Write_Chunks
+              or else S.DTab (D).Chunk_First not in 1 .. Max_Write_Chunks
+              or else S.DTab (D).Chunk_First + S.ChunkN (D) - 1
+                > Max_Write_Chunks
+            then
                Error := Bad_Layout;
                return;
             end if;
-            S.Layout.Datasets (D).Chunk_Btree_Addr := Cur;
-            if Cur > Unsigned_64'Last
-              - Unsigned_64 (Chunk_Btree_Size (S.DTab (D).Rank))
-            then
-               Error := Bad_Offset;
-               return;
-            end if;
-            Cur := Cur
-              + Unsigned_64 (Chunk_Btree_Size (S.DTab (D).Rank));
+            declare
+               Nodes : constant Natural := Chunk_Tree_Nodes (S.ChunkN (D));
+               Node  : constant Natural :=
+                 Chunk_Btree_Size (S.DTab (D).Rank);
+               Bytes : constant Natural := Nodes * Node;
+            begin
+               if Nodes not in 1 .. Max_Write_Tree_Nodes
+                 or else Bytes > Max_Write_Meta
+                 or else Cur > Unsigned_64'Last - Unsigned_64 (Bytes)
+               then
+                  Error := Bad_Offset;
+                  return;
+               end if;
+               S.Layout.Datasets (D).Chunk_Tree_Addr := Cur;
+               S.Layout.Datasets (D).Chunk_Tree_Nodes := Nodes;
+               S.Layout.Datasets (D).Chunk_Btree_Addr :=
+                 Cur + Unsigned_64 ((Nodes - 1) * Node);
+               Cur := Cur + Unsigned_64 (Bytes);
+            end;
          end if;
       end loop;
       S.Layout.Meta_End := Cur;
@@ -2574,17 +2808,26 @@ package body Hdf5_Spot.Writer is
             --  Unfiltered and shuffle-only chunks store the logical
             --  size; deflate may expand, so the caller supplies the
             --  measured stored sizes.
+            if S.DTab (D).Chunk_First not in 1 .. Max_Write_Chunks
+              or else S.DTab (D).Chunk_First + S.ChunkN (D) - 1
+                > Max_Write_Chunks
+            then
+               Error := Bad_Layout;
+               return;
+            end if;
             for E in 1 .. S.ChunkN (D) loop
                pragma Loop_Invariant (E in 1 .. Max_Write_Chunks);
                pragma Loop_Invariant
-                 (Cur >= S.Layout.Datasets (D).Data_Addr);
+                 (S.DTab (D).Chunk_First + E - 1 <= Max_Write_Chunks);
                declare
-                  St : Natural;
+                  St  : Natural;
+                  Idx : constant Natural :=
+                    S.DTab (D).Chunk_First + E - 1;
                begin
                   if S.DTab (D).Chunk_Filter = Filter_Deflate
                     or else S.DTab (D).Chunk_Filter = Filter_Shuffle_Deflate
                   then
-                     St := S.Store (D) (E);
+                     St := S.Store (Idx);
                   else
                      St := S.ChunkB (D);
                   end if;
@@ -2592,8 +2835,8 @@ package body Hdf5_Spot.Writer is
                      Error := Bad_Layout;
                      return;
                   end if;
-                  S.Layout.Datasets (D).Chunk_Stored (E) := St;
-                  S.Layout.Datasets (D).Chunk_Addr (E) := Cur;
+                  S.Layout.Chunk_Stored (Idx) := St;
+                  S.Layout.Chunk_Addr (Idx) := Cur;
                   if Cur > Unsigned_64'Last - Unsigned_64 (St) then
                      Error := Bad_Offset;
                      return;
@@ -2683,7 +2926,8 @@ package body Hdf5_Spot.Writer is
       Datasets    : Dataset_In_Array;
       N_Attrs     : Natural;
       Attrs       : Attr_In_Array;
-      Stored      : Chunk_Store_Array;
+      Stored      : Chunk_Size_Array;
+      Chunk_First : Chunk_First_Array;
       Layout      : out Multi_Layout;
       Error       : out Error_Kind)
    is
@@ -2696,7 +2940,7 @@ package body Hdf5_Spot.Writer is
                        D_Size => 0, Data_Len => 0,
                        Chunk_Rank => 0, Chunk_Dims => [others => 0],
                        Chunk_Filter => Filter_None,
-                       Chunk_Level => 0)],
+                       Chunk_Level => 0, Chunk_First => 0)],
          Num_D  => 0,
          Cnt    => [others => 0],
          CNam   => [others => [others => [others => 0]]],
@@ -2738,14 +2982,17 @@ package body Hdf5_Spot.Writer is
                               Rank => 0, Dims => [others => 0],
                               Is_Chunked => False, Chunk_Rank => 0,
                               Chunk_Dims => [others => 0],
-                              Chunk_Count => 0, Chunk_Bytes => 0,
+                              Chunk_Count => 0, Chunk_First => 0,
+                              Chunk_Bytes => 0,
                               Chunk_Filter => Filter_None,
                               Chunk_Level => 0,
-                              Chunk_Stored => [others => 0],
-                              Chunk_Addr => [others => 0],
                               Elem_Size => 0,
+                              Chunk_Tree_Addr => 0,
+                              Chunk_Tree_Nodes => 0,
                               Chunk_Btree_Addr => 0,
                               N_Attrs => 0, Attr_Idx => [others => 0])],
+            Chunk_Stored => [others => 0],
+            Chunk_Addr => [others => 0],
             Eof_At     => 0,
             Meta_End   => 0));
       Ok : Boolean;
@@ -2779,6 +3026,14 @@ package body Hdf5_Spot.Writer is
          Layout := S.Layout;
          return;
       end if;
+      for I in 1 .. S.Num_D loop
+         if I > N_Datasets then
+            Error := Bad_Layout;
+            Layout := S.Layout;
+            return;
+         end if;
+         S.DTab (I).Chunk_First := Chunk_First (I);
+      end loop;
 
       Sort_Multi_Tables (S);
 

@@ -133,9 +133,11 @@ package Hdf5_Spot.Groups is
 
    --  One dataset to write: full Path (parent "" means root),
    --  header fields as in Create_Dataset_File, Data_Addr/Len for
-   --  the streamed value (each at most Max_Read_Chunk). Chunk_Rank
+   --  the streamed value (contiguous values may exceed 1 MiB;
+   --  chunked totals are bounded by the writer chunk pool). Chunk_Rank
    --  is 0 for a contiguous dataset; otherwise it equals Rank and
-   --  Chunk_Dims holds one dividing chunk size per dimension.
+   --  Chunk_Dims holds one chunk size <= the dataset dimension per
+   --  axis (edge chunks are padded).
    --  Chunk_Filter selects the pipeline (v0.10.0) and Chunk_Level
    --  is the zlib level (0 .. 9, deflate only).
    type Dataset_Spec is record
@@ -223,6 +225,22 @@ package Hdf5_Spot.Groups is
       D_Flags : Unsigned_8;
       D_Size  : Natural;
       Data    : Byte_Buffer;
+      Error   : out Error_Kind);
+
+   --  Pointer form of Create_Dataset_File: streams Len bytes from
+   --  Data without copying the whole value, so the C API and callers
+   --  holding a foreign buffer can write values above 1 MiB. Len must
+   --  equal the dataset's exact byte size.
+   procedure Create_Dataset_File_From
+     (Path    : String;
+      Name    : String;
+      Rank    : Natural;
+      Dims    : Dataset.Dim_Array;
+      D_Class : Unsigned_8;
+      D_Flags : Unsigned_8;
+      D_Size  : Natural;
+      Data    : System.Address;
+      Len     : Unsigned_64;
       Error   : out Error_Kind);
 
    --  Storage form of one group's links, from its Link Info message.
