@@ -365,12 +365,16 @@ crate/GPR `hdf5_spot`.
    rule 15: root plus explicit/implicit groups (total including root
    at most `Max_Write_Groups` = 8) and contiguous datasets (at most
    `Max_Write_Datasets` = 8). Group paths exclude root; dataset
-   parents auto-create intermediate groups (h5py norm). Each group
-   holds at most `Snod_Links` = 8 links (single SNOD child, the K=4
-   leaf default); its B-tree key is the heap offset of the last
-   link and subgroup SNOD entries carry cache type 1 with the child
-   B-tree/heap addresses (dataset links stay cache type 0). Heap
-   segments pack NUL-terminated names with one trailing free block.
+   parents auto-create intermediate groups (h5py norm). A group holds
+   at most `Max_Group_Links` = 16 links. Up to `Snod_Links` = 8 links
+   it keeps the version-1 symbol table (single SNOD child, the K=4
+   leaf default); its B-tree key is the heap offset of the last link
+   and subgroup SNOD entries carry cache type 1 with the child
+   B-tree/heap addresses (dataset links and new-style child groups
+   stay cache type 0). Heap segments pack NUL-terminated names with
+   one trailing free block. Groups above eight links, groups with
+   dense attributes, and empty groups use the version-2 form in rule
+   15e.
    Float datatype messages carry precision - 1 in bytes 2-3 (31/63).
    Values are streamed in `Max_Read_Chunk` segments; a contiguous
    value has no per-value cap. Buffered header metadata is at most
@@ -387,15 +391,17 @@ crate/GPR `hdf5_spot`.
    4/8), scalar dataspace, value bytes inline. A target names the
    root (length 0), a group path, or a dataset path; unknown
    targets and duplicate names on one object are `Bad_Layout`.
-   Caps: `Max_Attrs_Per_Object` = 8, `Max_Write_Attrs` = 64 per
-   file, names 1..255 bytes plus NUL, values at most
-   `Max_Write_Attr_Data` = 64 bytes, one message at most
-   `Max_Write_Attr_Msg` = 1024 bytes, one object header at most
-   `Max_Write_Header` = 4096 bytes. Attributes are creation-time
-   only: appending to an existing file, dense/fractal-heap storage,
+   The first `Max_Inline_Attrs` = 8 attributes stay inline in the
+   object header; a larger set is written densely as described in
+   rule 15e. Caps: `Max_Attrs_Per_Object` = 64,
+   `Max_Write_Attrs` = 256 per file, names 1..255 bytes plus NUL,
+   values at most `Max_Write_Attr_Data` = 64 bytes, one inline
+   message at most `Max_Write_Attr_Msg` = 1024 bytes, one object
+   header at most `Max_Write_Header` = 4096 bytes. Attributes are
+   creation-time only: appending to an existing file,
    continuation-block emission, and array/string/enum/compound
    values are `Unsupported` (readers still follow other writers'
-   continuations and stream dense storage).
+   continuations).
 15c. Chunked writes (`Writer.Chunk_Tree_Nodes`,
    `Writer.Plan_Multi_File_Streamed`, `Writer.Encode_Chunk_Node`,
    `Dataset_In.Chunk_Rank`/`Chunk_Dims`, `Groups.Create_Multi_File`,
@@ -446,6 +452,35 @@ crate/GPR `hdf5_spot`.
    bounded by `Max_Stored_Chunk`. A filter with `Chunk_Rank = 0`,
    a level above 9, a zero or over-cap measured size, or a stored
    size from a caller that did not measure is `Bad_Layout`.
+15e. Dense writes (v0.19.0: `Writer.Group_New_Style`,
+   `Dataset_New_Style`, `Encode_Group_Header_New`,
+   `Encode_Dataset_Header_V2_Attrs`, `Encode_Link_Region`,
+   `Encode_Attr_Region`, `Dense_Write`) use a version-2 object header
+   (OHDR, flags 2, four-byte chunk-0 size, packed four-byte message
+   headers, Jenkins checksum over the header except its last four
+   bytes) for every object that needs dense storage. A new-style
+   group carries Group Info (0x000A) and Link Info (0x0002); up to
+   eight links are compact 0x0006 messages, more than eight are the
+   same link bodies packed into one managed fractal-heap direct
+   block and indexed by a depth-0 version-2 B-tree (type 5, records
+   sorted by the Jenkins name hash). Dense attributes use Attribute
+   Info (0x0015), version-3 attribute bodies in the heap, and a
+   depth-0 type-8 index (heap ID, flags, untracked creation order
+   0xFFFF, hash). Empty groups are new-style with no link messages.
+   One managed direct block per set holds at most 65,536 bytes of
+   objects; the block size is a power of two from 512 to 65,536 and
+   the name index node is a power of two from 512 to 65,536
+   (`Dense_Write.Max_Block_Bytes`/`Max_Node_Bytes`). FRHP carries id
+   length 7/32-bit offsets for links and 8/40-bit offsets for
+   attributes, width 4, maximum direct block 65,536, one root direct
+   block (`root_rows = 0`), checksummed direct blocks, and an
+   undefined free-space-manager address (libhdf5 creates one if the
+   file is later opened read-write). Checksums follow libhdf5:
+   FRHP over 142 bytes, BTHD over 34, a leaf over its used bytes,
+   and FHDB over the whole block with its checksum field zeroed.
+   Sets that do not fit the single-block/depth-0 ceilings, or a
+   header above 4096 bytes, are `Unsupported` before any byte is
+   written.
 16. The C boundary never propagates an Ada exception. Every wrapper
     catches all exceptions and returns a code; `hdf5_last_error` text is
     valid until the next call on the calling thread's sequence. C
@@ -461,7 +496,7 @@ crate/GPR `hdf5_spot`.
     `Extensible_Array`, `V2_Btree`) stay On; Extensible Array
     doubling-table geometry and page placement are arithmetic
     orchestration in the Off cursor, not byte parsing.
-18a. Dense storage (v0.12.0) is read-only and follows the HDF5 File
+18a. Dense storage reads (v0.12.0) follow the HDF5 File
     Format Specification III.A.2 and III.G literally. Version-2
     B-tree headers (BTHD), leaves (BTLF), and internal nodes (BTIN)
     are parsed with the derived child/record-count field widths and
@@ -569,6 +604,23 @@ crate/GPR `hdf5_spot`.
     contiguous-only requests keep the v0.17 plan/encode path. The C
     ABI is unchanged.
 
+26. Public API changes in v0.19.0: `Max_Group_Links` (16) is added;
+    `Child_Array` grows from `Snod_Links` to `Max_Group_Links` and
+    `Child_Link` gains `Has_Symbol_Table`. `Max_Attrs_Per_Object`
+    becomes 64, `Max_Inline_Attrs` (8) is added, and
+    `Max_Write_Attrs` becomes 256 per file. `Dense_Region`,
+    `Group_Plan.New_Style`/`Link_Region`/`Attr_Region`, and
+    `Dataset_Plan.New_Style`/`Attr_Region` are added.
+    `Group_New_Style`, `Dataset_New_Style`, `Link_Body_Size`,
+    `Attr_Body_Size`, `Link_Block_Size`, `Link_Node_Size`,
+    `Attr_Block_Size`, `Attr_Node_Size`, `Encode_Group_Header_New`,
+    `Encode_Link_Region`, `Encode_Attr_Region`, and
+    `Encode_Dataset_Header_V2_Attrs` are added, and the
+    `Dense_Write` package exposes the FRHP/FHDB/BTHD/BTLF encoders.
+    Empty groups are now written (new-style) instead of
+    `Unsupported`. The C ABI is unchanged; the C attribute cap is
+    now 256 per file and 64 per object.
+
 18. Silver (absence of run-time errors) is the starting point, proven
     with `gnatprove --mode=silver --level=2 --checks-as-errors=on`.
     Proof is bounded (`--steps=20000`, `--ce-steps=1000`,
@@ -584,22 +636,29 @@ crate/GPR `hdf5_spot`.
     project's virtual address space outgrew the previous 6 GiB cap
     while peak RSS stayed near 2.5 GiB). A check beyond the budget is
     unproved, never
-    a silently different result. One encoder is a deliberate
-    boundary exception: the legacy `Writer.Encode_Chunk_Tree` is
-    `SPARK_Mode => Off` with a proved Pre/Post contract, because its
-    5,000-chunk node arithmetic exceeded the per-check budget. The
-    streamed per-node encoder (`Encode_Chunk_Node`) and decoder are
-    SPARK-On, as are the tree geometry and planner; the legacy
-    encoder is covered by the differential fixtures. Higher
+    a silently different result. Several byte encoders and the
+    multi-file planners are deliberate boundary exceptions (v0.19.0):
+    the legacy `Writer.Encode_Chunk_Tree`, the version-2 dense
+    header/region encoders (`Encode_Group_Header_New`,
+    `Encode_Dataset_Header_V2_Attrs`, `Encode_Link_Region`,
+    `Encode_Attr_Region`, and the body helpers), and
+    `Writer.Plan_Multi_File`/`Plan_Multi_File_Streamed` are
+    `SPARK_Mode => Off` with contracts, because their combined
+    formulas exceeded the memory budget (the unproved planner proof
+    peaked above 9 GiB). The fractal-heap/B-tree byte encoders
+    (`Dense_Write`), the size functions, the policy predicates, the
+    streamed per-node encoder, and every reader parser remain
+    SPARK-On; the off-bodies are covered by the unit suites and the
+    differential fixtures. Higher
     assurance levels are future milestones, not present claims.
 
 ## 4. Verification
 
 `alr build`, `scripts/prove.sh` (flow + Silver under a hard memory
 cap, logs in `proof/logs/`), AUnit suites via `alr test` (Superblock + Streaming +
-Symbol + Attributes + Writer + Chunked + Modern + Dense + Chunk_Index + Shared + Compact: 107 routines on synthetic structures
+Symbol + Attributes + Writer + Chunked + Modern + Dense + Dense_Write + Chunk_Index + Shared + Compact: 115 routines on synthetic structures
 plus temp-file round trips), `gnatprove --mode=silver --level=2`
-(flow 604 checks, Silver 3,815 checks, zero unproved),
+(flow 684 checks, Silver 4,110 checks, zero unproved),
 and the E2E oracle
 (`tests/e2e_oracle.sh`): dataset fixtures generated with `h5import`,
 attribute fixtures with `h5py` (`libver='earliest'` v1 headers and
@@ -614,7 +673,9 @@ paged Fixed Arrays, Extensible Arrays with secondary/paged blocks,
 v2 B-tree chunk indexes, partial edges, sparse fill values, and
 unfiltered chunks above 1 MiB, writer scale-up fixtures (partial
 edges, a 4,995-chunk depth-3 tree, 2 MiB values, a 300,000-chunk
-depth-4 tree, and a 100,000-chunk filtered tree), written files
+depth-4 tree, and a 100,000-chunk filtered tree), dense writer
+fixtures (15 links, 64+9+9+9 attributes, in the streamed and
+contiguous planners), written files
 (single and multi) generated by the library
 itself and verified with `h5dump`/`h5ls`/`h5py` plus a byte-identical
 read-back through the reader, and the differential compat oracle

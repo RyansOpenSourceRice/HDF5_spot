@@ -25,7 +25,10 @@ offset arithmetic guarded against 64-bit wrap in the SPARK contracts.
 ## Why the SPARK boundary sits where it does
 
 - `Hdf5_Spot`, `Superblock`, `Dataset`, `Object_Header`, `Links`,
-  `Fixed_Array`, `Symbol`, `Attributes`, `Writer`: `SPARK_Mode => On`.
+  `Fixed_Array`, `Symbol`, `Attributes`, `Dense_Write`: `SPARK_Mode
+  => On`; `Writer` is On except for the version-2 dense encoders and
+  the two multi-file planners, which are Off with contracts (v0.19.0,
+  documented below).
   Pure buffer math, provable at Silver today, higher levels later.
 - `Stream_File`: `SPARK_Mode => Off`. It wraps `Ada.Streams.Stream_IO`,
   which is outside the SPARK subset. It does no parsing — it moves bytes
@@ -568,6 +571,71 @@ zero unproved, peak engine RSS 4.4 GiB under the hard 6 GiB cap.
 The proof cost grew because the new pure parsers add per-field
 checks on file-derived sizes; the strong contracts keep the
 traversal in the SPARK-Off cursor out of the proof.
+
+## Dense writes: measured facts and layering (v0.19.0)
+
+The write side mirrors the read-side structures with one managed
+direct block and one depth-0 name index per set. Measured with
+h5py 3.16 / HDF5 2.0:
+
+- `libver='earliest'` never densifies: twelve links stay in a
+  symbol table and twelve attributes stay inline in a version-1
+  header. `libver='latest'` writes a version-2 header with
+  `ginfo`/`linfo` or `ainfo`; that measurement is why version-2
+  header emission is part of the milestone.
+- Link heap: ID length 7 (32-bit offset, 16-bit length), width 4,
+  start block 512, maximum direct block 65,536, flags 2
+  (checksummed direct blocks). Attribute heap: ID length 8 (40-bit
+  offset), start 1,024.
+- BTHD is 38 bytes; a leaf has a six-byte header, records, then
+  a Jenkins checksum over the used bytes (the rest of the node is
+  padding). Type-5 records are hash then heap ID (11 bytes); type-8
+  records are heap ID, flags, untracked creation order 0xFFFF, then
+  hash (17 bytes), sorted by hash.
+- FRHP checksums cover the first 142 bytes, BTHD the first 34, and
+  FHDB the whole block with its checksum field zeroed.
+- libhdf5 accepts a heap whose free-space-manager address is
+  undefined even with free space left in the block (read-only and
+  `r+`), a B-tree node size of 1,024, a heap start block of 1,024,
+  and a version-2 header whose chunk 0 has no NIL gap. Those
+  experiments removed the format risk before the encoders were
+  wired into the planner.
+
+Policy matches the libhdf5 defaults: up to 8 links keep the
+version-1 symbol table, up to 8 attributes stay inline, and empty
+groups are new-style with no link messages (an old-style group
+needs a non-empty SNOD leaf). A group with 9..15 links (the
+8-dataset + 7-subgroup maximum under the current object caps) or a
+dense attribute set becomes version-2; links to such a child use
+SNOD cache type 0.
+
+`Hdf5_Spot.Dense_Write` is SPARK-On and owns the byte-level
+encoders; `Writer` owns the version-2 header, link/attribute
+bodies, region sizing, and the planner decisions; `Groups` calls
+the encoders in its two header-image builders. The v0.19 planner
+formula outgrew the proof budget: with the new sizing and placement
+phases inlined, `Plan_Multi_File` peaked above 9 GiB in one
+`gnatwhy3` process and was killed. Splitting the sizing code into
+five phases and moving the two planners plus the version-2
+encoders to `SPARK_Mode => Off` with contracts brought the writer
+back under 1 GiB; the phases, the size functions, the policy
+predicates, and `Dense_Write` remain On and are proved in their
+calling contexts. The encoders also assert their exact byte counts
+at run time, and the E2E oracle checks the resulting files with
+libhdf5.
+
+A cold gate after v0.19.0: flow 684 checks, Silver 4,110 checks,
+zero unproved, project peak engine RSS 964 MiB under the 8 GiB
+per-tool cap. The formula peak that forced the planner boundary was
+above 9 GiB before the split.
+
+The legacy and
+streamed planners share `Place_Group_Header`/`Place_Dataset_Header`
+so both emit the same layout. The measured fixture is
+`examples/write_dense`: a root group with 15 links, 64 attributes on
+one dataset, and 9 attributes each on the root, an empty group, and
+a chunked dataset, in both planner modes. h5py, h5dump, h5ls,
+h5stat, and this library's reader all agree.
 
 ## Old-style groups: measured facts and layering (v0.15.0)
 
