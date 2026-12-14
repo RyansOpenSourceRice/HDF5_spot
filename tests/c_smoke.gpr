@@ -16,7 +16,7 @@ project C_Smoke is
                    "e2e_c_write_multi.c", "e2e_c_write_attrs.c",
                    "e2e_c_write_chunked.c", "e2e_c_write_filtered.c",
                    "e2e_c_dense.c", "e2e_c_list.c", "e2e_c_attr.c", "e2e_c_large.c",
-                   "e2e_c_chunk_large.c");
+                   "e2e_c_chunk_large.c", "e2e_c_dense_write.c");
    for Create_Missing_Dirs use "True";
 
    package Compiler is

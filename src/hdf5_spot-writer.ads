@@ -14,6 +14,7 @@
 pragma SPARK_Mode (On);
 
 with Hdf5_Spot.Dataset; use Hdf5_Spot.Dataset;
+with Hdf5_Spot.Dense_Write;
 
 package Hdf5_Spot.Writer is
 
@@ -36,6 +37,11 @@ package Hdf5_Spot.Writer is
    --  Each written group holds at most Snod_Links links.
    Snod_1_Size : constant Natural := 328;
    Snod_Links : constant Positive := 8;
+
+   --  The most links any written group can hold: every dataset plus
+   --  every other group, all parented by one group. Above Snod_Links
+   --  the group is written new-style with dense link storage.
+   Max_Group_Links : constant Positive := 16;
 
    --  Multi-file bounds (bounded subsets of spec-unbounded
    --  structures): group and dataset counts, path lengths, and the
@@ -104,14 +110,17 @@ package Hdf5_Spot.Writer is
    --  Attribute subset written with the file (creation-time only;
    --  in-place append is a later milestone). Scalar little-endian
    --  integer/float values, mirroring the v0.4.0 read subset.
-   --  At most Max_Attrs_Per_Object messages per object header and
-   --  Max_Write_Attrs per file; names are 1 .. 255 bytes plus NUL;
+   --  At most Max_Attrs_Per_Object attributes per object (inline up
+   --  to Max_Inline_Attrs, dense above) and Max_Write_Attrs per file; names are 1 .. 255 bytes plus NUL;
    --  values are at most Max_Write_Attr_Data bytes; one attribute
    --  message is at most Max_Write_Attr_Msg; one object header image is
    --  at most Max_Write_Header bytes (continuation emission is a
    --  later milestone; readers already follow other writers').
-   Max_Write_Attrs      : constant Positive := 64;
-   Max_Attrs_Per_Object : constant Positive := 8;
+   Max_Write_Attrs      : constant Positive := 256;
+   Max_Attrs_Per_Object : constant Positive := 64;
+   --  Inline attribute messages stop at the libhdf5 default compact
+   --  limit; above it the set moves to a fractal heap + v2 B-tree.
+   Max_Inline_Attrs : constant Positive := 8;
    Max_Write_Attr_Name  : constant Positive := 256;
    Max_Write_Attr_Data  : constant Positive := 64;
    Max_Write_Attr_Msg   : constant Positive := 1_024;
@@ -300,12 +309,27 @@ package Hdf5_Spot.Writer is
       Heap_Off    : Unsigned_64;
       Child_Addr  : File_Offset;
       Is_Group    : Boolean;
+      --  False for a new-style child group: its header carries Link
+      --  Info instead of a symbol table, so the SNOD cache type is 0.
+      Has_Symbol_Table : Boolean;
       Child_Btree : File_Offset;
       Child_Heap  : File_Offset;
    end record;
 
    type Child_Array is
-     array (Positive range 1 .. Snod_Links) of Child_Link;
+     array (Positive range 1 .. Max_Group_Links) of Child_Link;
+
+   --  One dense-storage region: a fractal-heap header and direct
+   --  block followed by a v2 B-tree header and leaf node.
+   type Dense_Region is record
+      Present    : Boolean;
+      Heap_Addr  : File_Offset;
+      Block_Addr : File_Offset;
+      Block_Size : Natural;
+      Btree_Addr : File_Offset;
+      Node_Addr  : File_Offset;
+      Node_Size  : Natural;
+   end record;
 
    type Group_Plan is record
       Header_Addr : File_Offset;
@@ -318,6 +342,12 @@ package Hdf5_Spot.Writer is
       Links       : Child_Array;
       N_Attrs     : Natural;
       Attr_Idx    : Attr_Index_Array;
+      --  New_Style is True when the group uses a version-2 header
+      --  (dense links or dense attributes). Link_Region is present
+      --  only for more than Snod_Links links.
+      New_Style   : Boolean;
+      Link_Region : Dense_Region;
+      Attr_Region : Dense_Region;
    end record;
 
    type Group_Plan_Array is
@@ -349,6 +379,9 @@ package Hdf5_Spot.Writer is
       Chunk_Btree_Addr : File_Offset;
       N_Attrs     : Natural;
       Attr_Idx    : Attr_Index_Array;
+      --  Dense attributes force a version-2 dataset header.
+      New_Style   : Boolean;
+      Attr_Region : Dense_Region;
    end record;
 
    type Dataset_Plan_Array is
@@ -400,7 +433,8 @@ package Hdf5_Spot.Writer is
       Stored     : Chunk_Size_Array;
       Chunk_First : Chunk_First_Array;
       Layout     : out Multi_Layout;
-      Error      : out Error_Kind);
+      Error      : out Error_Kind)
+   with SPARK_Mode => Off;
 
    --  Streamed planner (v0.18.0). Same object rules as
    --  Plan_Multi_File, but chunk counts are bounded only by
@@ -417,7 +451,8 @@ package Hdf5_Spot.Writer is
       N_Attrs    : Natural;
       Attrs      : Attr_In_Array;
       Layout     : out Multi_Layout;
-      Error      : out Error_Kind);
+      Error      : out Error_Kind)
+   with SPARK_Mode => Off;
 
    --  One chunk B-tree entry (leaf: chunk origin, stored size, and
    --  payload address; internal: first key of the child and the
@@ -662,6 +697,161 @@ package Hdf5_Spot.Writer is
       N_Attrs   : Natural;
       Attrs     : Attr_In_Array;
       Idx       : Attr_Index_Array;
+      Error     : out Error_Kind)
+   with
+     Pre => Last <= Buf'Last
+       and then (Buf'First = 1 or else Last >= Buf'First - 1)
+       and then Rank in 1 .. Max_Dims
+       and then D_Size in 1 | 2 | 4 | 8
+       and then N_Attrs <= Max_Attrs_Per_Object
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Dense storage (v0.19.0). A group is new-style when it holds
+   --  more than Snod_Links links or more than Max_Attrs_Per_Object
+   --  inline attributes; a dataset is new-style when its attribute
+   --  set is dense. The callers use the same predicates to size the
+   --  header image.
+   --  Empty groups are new-style too: a symbol-table group needs a
+   --  non-empty leaf, while a version-2 header with Link Info and no
+   --  link messages is the natural empty form.
+   function Group_New_Style (N_Links, N_Attrs : Natural) return Boolean is
+     (N_Links = 0
+      or else N_Links > Snod_Links
+      or else N_Attrs > Max_Inline_Attrs);
+
+   function Dataset_New_Style (N_Attrs : Natural) return Boolean is
+     (N_Attrs > Max_Inline_Attrs);
+
+   --  Body sizes without the message header: one Link message body
+   --  (version 1, flags 0, one-byte or two-byte name length, name,
+   --  target) and one version-3 attribute body (fixed fields, name
+   --  with NUL, datatype, four-byte scalar dataspace, value).
+   function Link_Body_Size (Name_Len : Natural) return Natural
+   with Pre => Name_Len <= Max_Write_Path,
+     Post => Link_Body_Size'Result in 11 .. 268;
+
+   function Attr_Body_Size (A : Attr_In) return Natural
+   with Pre => A.Name_Len <= Max_Write_Attr_Name
+     and then A.Data_Len <= Max_Write_Attr_Data
+     and then A.D_Class in Class_Fixed_Point | Class_Floating,
+     Post => Attr_Body_Size'Result <= 358;
+
+   --  Managed heap block and B-tree leaf node sizes for a dense set:
+   --  powers of two, at least 512, at most 65,536. A result of
+   --  65,536 that is still too small is rejected by the encoder.
+   function Link_Block_Size (Links : Child_Array; N : Natural) return Natural
+   with Pre => N <= Max_Group_Links,
+     Post => Link_Block_Size'Result in 512 .. Dense_Write.Max_Block_Bytes;
+
+   function Link_Node_Size (N : Natural) return Natural
+   with Pre => N <= Max_Group_Links,
+     Post => Link_Node_Size'Result in 512 .. Dense_Write.Max_Node_Bytes;
+
+   function Attr_Block_Size
+     (Attrs : Attr_In_Array; Idx : Attr_Index_Array; N : Natural)
+      return Natural
+   with Pre => N <= Max_Attrs_Per_Object,
+     Post => Attr_Block_Size'Result in 512 .. Dense_Write.Max_Block_Bytes;
+
+   function Attr_Node_Size (N : Natural) return Natural
+   with Pre => N <= Max_Attrs_Per_Object,
+     Post => Attr_Node_Size'Result in 512 .. Dense_Write.Max_Node_Bytes;
+
+   --  Encode a new-style group header: ginfo, linfo, compact link
+   --  messages when N_Links <= Snod_Links, inline v3 attributes when
+   --  N_Attrs <= Max_Attrs_Per_Object, and otherwise only the ainfo
+   --  message naming the dense attribute heap/tree.
+   procedure Encode_Group_Header_New
+     (Buf          : in out Byte_Buffer;
+      Last         : in out Natural;
+      Links        : Child_Array;
+      N_Links      : Natural;
+      N_Attrs      : Natural;
+      Attrs        : Attr_In_Array;
+      Idx          : Attr_Index_Array;
+      Link_Heap    : File_Offset;
+      Link_Btree   : File_Offset;
+      Link_Dense   : Boolean;
+      Attr_Heap    : File_Offset;
+      Attr_Btree   : File_Offset;
+      Attr_Dense   : Boolean;
+      Error        : out Error_Kind)
+   with
+     Pre => N_Links <= Max_Group_Links
+       and then N_Attrs <= Max_Attrs_Per_Object
+       and then Last <= Buf'Last
+       and then (Buf'First = 1 or else Last >= Buf'First - 1)
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Encode one dense link region: FRHP, FHDB with packed link
+   --  bodies, BTHD and one BTLF leaf in Sorted_hash order.
+   procedure Encode_Link_Region
+     (Buf        : in out Byte_Buffer;
+      Last       : in out Natural;
+      Links      : Child_Array;
+      N_Links    : Natural;
+      Heap_Addr  : File_Offset;
+      Block_Addr : File_Offset;
+      Btree_Addr : File_Offset;
+      Node_Addr  : File_Offset;
+      Block_Size : Natural;
+      Node_Size  : Natural;
+      Error      : out Error_Kind)
+   with
+     Pre => N_Links in 1 .. Max_Group_Links
+       and then Block_Size in 512 .. Dense_Write.Max_Block_Bytes
+       and then Node_Size in 512 .. Dense_Write.Max_Node_Bytes
+       and then Last <= Buf'Last
+       and then (Buf'First = 1 or else Last >= Buf'First - 1)
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Encode one dense attribute region (version-3 bodies in the
+   --  heap, type-8 records in the leaf).
+   procedure Encode_Attr_Region
+     (Buf        : in out Byte_Buffer;
+      Last       : in out Natural;
+      Attrs      : Attr_In_Array;
+      Idx        : Attr_Index_Array;
+      N_Attrs    : Natural;
+      Heap_Addr  : File_Offset;
+      Block_Addr : File_Offset;
+      Btree_Addr : File_Offset;
+      Node_Addr  : File_Offset;
+      Block_Size : Natural;
+      Node_Size  : Natural;
+      Error      : out Error_Kind)
+   with
+     Pre => N_Attrs in 1 .. Max_Attrs_Per_Object
+       and then Block_Size in 512 .. Dense_Write.Max_Block_Bytes
+       and then Node_Size in 512 .. Dense_Write.Max_Node_Bytes
+       and then Last <= Buf'Last
+       and then (Buf'First = 1 or else Last >= Buf'First - 1)
+       and then Buf'Last <= Buffer_Index'Last - 16_384;
+
+   --  Encode a version-2 dataset header: the same dataspace,
+   --  datatype, filter and layout bodies as the v1 encoder, plus
+   --  inline v3 attributes or an ainfo message for a dense set.
+   procedure Encode_Dataset_Header_V2_Attrs
+     (Buf       : in out Byte_Buffer;
+      Last      : in out Natural;
+      Rank      : Natural;
+      Dims      : Dim_Array;
+      D_Class   : Unsigned_8;
+      D_Flags   : Unsigned_8;
+      D_Size    : Natural;
+      Data_Addr : File_Offset;
+      Data_Size : Unsigned_64;
+      Is_Chunked  : Boolean;
+      Chunk_Dims  : Dim_Array;
+      Chunk_Btree : File_Offset;
+      Chunk_Filter : Filter_Kind;
+      Chunk_Level  : Natural;
+      N_Attrs   : Natural;
+      Attrs     : Attr_In_Array;
+      Idx       : Attr_Index_Array;
+      Attr_Heap : File_Offset;
+      Attr_Btree : File_Offset;
+      Attr_Dense : Boolean;
       Error     : out Error_Kind)
    with
      Pre => Last <= Buf'Last

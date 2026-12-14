@@ -26,15 +26,18 @@ is SPARK Silver plus tests — not the end state.
 > dataset, partial edges, 1 MiB per chunk), unfiltered or with
 > shuffle, deflate, or shuffle+deflate filters, streams contiguous
 > values of any size,
-> with creation-time scalar attributes (8 per object, 64 bytes each),
+> with creation-time scalar attributes (up to 64 per object, 256 per
+> file, 64 bytes each; more than eight per object use dense
+> fractal-heap storage), dense group links above eight, empty groups,
 > and reads chunked
 > datasets (any chunk index kind, any chunk count, partial edges,
 > fill values, unfiltered chunks above 1 MiB) with the same
 > shuffle/deflate filters via the C zlib shim (1 MiB logical
 > chunk, `compressBound` stored headroom).
-> Dense writes, filtered fractal heaps, other filters, SOHM heap
-> references, array/string attributes, empty groups, and writer
-> over-cap files are reported as `Unsupported`, never misread. Dense group/attribute reads, old-style symbol-table groups
+> Filtered fractal heaps, indirect-root or multi-block dense heaps,
+> deeper name indexes, other filters, SOHM heap references,
+> array/string attributes, and writer over-cap files are reported as
+> `Unsupported`, never misread. Dense group/attribute reads, old-style symbol-table groups
 > of any size, and chunked dataset reads are streamed without a count
 > cap; the C listing calls report the exact total even when the caller
 > buffer is short. `List_Group` remains a bounded 256-link convenience

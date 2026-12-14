@@ -97,21 +97,22 @@ delta in `CHANGELOG.md` in the same change.
 
 ## Does NOT work yet
 
-Dense (fractal-heap) **writes**, filtered fractal heaps, SOHM heap
-references, compact-link groups above 256 links, more than 5,000
-total chunks, more than 8 datasets or links per group, group-count
-growth, true per-chunk streaming, chunks above 1 MiB, big-endian
-data, variable-length/compound/enum datatypes, attributes on existing
+Filtered fractal heaps, indirect-root or multi-block dense heaps,
+name indexes deeper than one leaf, links beyond the current object
+caps, SOHM heap references, compact-link groups above 256 links,
+true per-chunk streaming, chunks above 1 MiB, big-endian data,
+variable-length/compound/enum datatypes, attributes on existing
 files, and symbolic links. Reads of unsupported structures return
 `Unsupported`, never a misread; the writer refuses them before
 emitting a byte.
 
 ### Chunked write gaps (v0.18.0 -> next chunk milestone)
 
-- **Larger object counts.** More than 8 datasets, more than 8 links
+- **Larger object counts.** More than 8 datasets, more than 15 links
   per group, and more than 7 explicit groups need a larger metadata
-  policy and, for groups, multi-SNOD B-trees. Chunk counts are already
-  streamed up to 100,000,000 per dataset.
+  policy. Dense link storage removes the single-SNOD limit at nine
+  links; object-count growth is still scheduled. Chunk counts are
+  already streamed up to 100,000,000 per dataset.
 - **True per-chunk streaming.** A chunk is still gathered into one
   bounded buffer (at most 1 MiB); unfiltered chunks above 1 MiB would
   need segment-wise payload writes and B-tree address planning.
@@ -126,19 +127,21 @@ emitting a byte.
 - **Continuation-block emission.** Attributes are inline only, and
   the 4 KiB per-header cap keeps that true. Readers already follow
   other writers' continuations.
-- **Dense/fractal-heap attribute storage** for large sets.
+- **Dense/fractal-heap attribute storage** for sets larger than the
+  single-block/depth-0 ceiling (multi-block heaps and deeper indexes).
 - **Array, string, enum, compound, variable-length, and big-endian
   attribute values** (scalar little-endian integer/float only).
 - **Shared datatype/dataspace references** inside attribute
   messages.
 
-### Read coverage still to come (v0.19.0+)
+### Read coverage still to come (v0.20.0+)
 
 Each of these is one milestone, promoted from `Unsupported` only
 with its own oracle fixtures:
 
-- **Dense storage writes**: fractal-heap direct/indirect block
-  emission plus version-2 B-tree insertion (v1 gap).
+- **Dense storage writes beyond one block**: indirect-root heaps,
+  multiple direct blocks, deeper name indexes, and filtered heaps
+  (v0.19.0 wrote the single-block/depth-0 subset).
 - **SOHM heap references**: shared version 3 type 1. Fixtures need a
   libhdf5 writer with shared-message indexes enabled.
 - **Committed dataspaces**: decode/resolve is present, but libhdf5
@@ -199,7 +202,12 @@ with its own oracle fixtures:
 - v0.18.0: streamed chunk metadata — per-leaf/per-level writing, any
   depth up to 100,000,000 chunks per dataset, headers encoded after
   the payload pass, and one-pass filtered chunks.
-- v0.19.0: dense/fractal-heap writes for groups and attributes.
+- v0.19.0: dense/fractal-heap writes for groups and attributes —
+  version-2 headers, compact links, one managed direct block,
+  depth-0 type-5/type-8 name indexes, empty groups, 64 attributes per
+  object and 256 per file.
+- v0.20.0: object-count growth (more datasets, groups, and links) and
+  multi-block dense heaps with deeper name indexes.
 - v1.0.0: stabilized C ABI, proof level above Silver on the parsing core,
   500 TiB streaming soak tests.
 

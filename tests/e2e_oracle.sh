@@ -1266,5 +1266,75 @@ else
   echo "skip: python3+h5py absent, writer scale-up oracle skipped"
 fi
 
+
+# ---- dense group/attribute writes (v0.19.0) ----
+if python3 -c "import h5py" >/dev/null 2>&1; then
+  W19="$TMP/w19"
+  mkdir -p "$W19"
+  if "$BIN/write_dense" "$W19/dense.h5"; then
+    ok "dense writer file (streamed planner)"
+  else
+    no "dense writer file (streamed planner)"
+  fi
+  if "$BIN/write_dense" "$W19/dense_c.h5" contig; then
+    ok "dense writer file (contiguous planner)"
+  else
+    no "dense writer file (contiguous planner)"
+  fi
+  for f in dense dense_c; do
+    if python3 -c "import h5py,numpy as np,sys; \
+f=h5py.File(sys.argv[1],'r'); \
+sys.exit(0 if (len(f.keys())==15 and len(f.attrs)==9 \
+  and len(f['d0'].attrs)==64 and len(f['g0'].attrs)==9 \
+  and len(f['d1'].attrs)==9 and len(f['d7'].attrs)==9 \
+  and int(f['d0'].attrs['a63'])==63 \
+  and int(f['g0'].attrs['ga8'])==208 \
+  and int(f['d7'].attrs['c8'])==408 \
+  and f['d7'][...].tolist()==[70,71,72,73]) else 1)" \
+      "$W19/$f.h5"; then
+      ok "dense $f: 15 dense links and dense attributes through h5py"
+    else
+      no "dense $f: 15 dense links and dense attributes through h5py"
+    fi
+  done
+  "$BIN/list_group" "$W19/dense.h5" / | LC_ALL=C sort > "$W19/root.txt"
+  printf 'd0\nd1\nd2\nd3\nd4\nd5\nd6\nd7\ng0\ng1\ng2\ng3\ng4\ng5\ng6\n' \
+    > "$W19/root.want"
+  if cmp -s "$W19/root.txt" "$W19/root.want"; then
+    ok "dense root links through our reader"
+  else
+    no "dense root links through our reader"
+  fi
+  "$BIN/list_attrs" "$W19/dense.h5" /d0 | LC_ALL=C sort > "$W19/a0.txt"
+  if [ "$(wc -l < "$W19/a0.txt")" -eq 64 ]; then
+    ok "64 dense attributes listed by our reader"
+  else
+    no "64 dense attributes listed by our reader"
+  fi
+  "$BIN/read_attr" "$W19/dense.h5" /d0 a63 > "$W19/a63.bin"
+  if [ "$(wc -c < "$W19/a63.bin")" -eq 4 ]; then
+    ok "dense attribute value read by our reader"
+  else
+    no "dense attribute value read by our reader"
+  fi
+  if h5dump -H "$W19/dense.h5" >/dev/null 2>&1; then
+    ok "h5dump parses the dense file"
+  else
+    no "h5dump parses the dense file"
+  fi
+  if h5ls -r "$W19/dense.h5" | grep -q "/g6"; then
+    ok "h5ls lists the dense group file"
+  else
+    no "h5ls lists the dense group file"
+  fi
+  if h5stat "$W19/dense.h5" >/dev/null 2>&1; then
+    ok "h5stat parses the dense file"
+  else
+    no "h5stat parses the dense file"
+  fi
+else
+  echo "skip: python3+h5py absent, dense write oracle skipped"
+fi
+
 echo "e2e: $pass passed, $fail failed"
 exit "$fail"

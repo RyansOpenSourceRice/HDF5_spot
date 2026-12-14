@@ -734,8 +734,10 @@ package body Hdf5_Spot.C_API is
         array (0 .. 7) of aliased C_Dataset_In;
       package Dataset_Overlay is
         new System.Address_To_Access_Conversions (C_Dataset_Array);
+      --  One slot per attribute the writer accepts (256 since
+      --  v0.19.0, when dense sets raised the per-file cap).
       type C_Attr_Array is
-        array (0 .. 63) of aliased C_Attr_In;
+        array (0 .. 255) of aliased C_Attr_In;
       package Attr_Overlay is
         new System.Address_To_Access_Conversions (C_Attr_Array);
       G_Array : Hdf5_Spot.Groups.Group_Name_Array;
@@ -936,7 +938,7 @@ package body Hdf5_Spot.C_API is
             end;
          end loop;
          Num_A := Natural (Nattrs);
-         for A in 0 .. 63 loop
+         for A in 0 .. 255 loop
             exit when A >= Num_A;
             declare
                AS : C_Attr_In renames

@@ -200,8 +200,9 @@ package Hdf5_Spot.Groups is
    --  Attributes are creation-time only: N_Attrs scalar values are
    --  placed inline in their object's header (root, group, or
    --  dataset), at most Writer.Max_Attrs_Per_Object per object and
-   --  Writer.Max_Write_Attrs per file. Dense storage, in-place
-   --  append, and continuation emission are later milestones.
+   --  Writer.Max_Write_Attrs per file. More than eight on one object
+   --  use dense fractal-heap storage. In-place append and
+   --  continuation emission are later milestones.
    procedure Create_Multi_File
      (File_Path  : String;
       N_Groups   : Natural;

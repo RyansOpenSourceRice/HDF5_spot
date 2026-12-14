@@ -587,6 +587,21 @@ sys.exit(0 if np.array_equal(a,w) else 1)" "$TMP/c_chunk.h5"
   else
     no "C API 6,000-chunk streamed value"
   fi
+
+  # ---- dense writes: 15 links and 64+9 attributes through the C ABI
+  if "$BIN/e2e_c_dense_write" "$TMP/c_dense.h5" >/dev/null; then
+    if python3 -c "import h5py,sys; \
+f=h5py.File(sys.argv[1],'r'); \
+sys.exit(0 if (len(f.keys())==15 and len(f['d0'].attrs)==64 \
+  and len(f.attrs)==9 and int(f['d0'].attrs['a63'])==63 \
+  and int(f.attrs['a08'])==108) else 1)" "$TMP/c_dense.h5"; then
+      ok "C API dense 15-link/64-attribute write"
+    else
+      no "C API dense 15-link/64-attribute write"
+    fi
+  else
+    no "C API dense 15-link/64-attribute write"
+  fi
 fi
 
 echo "compat: $pass passed, $fail failed"

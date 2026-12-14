@@ -3131,6 +3131,140 @@ package body Hdf5_Spot.Groups is
    --  compressed chunk sizes. Chunk trees live in reserved regions
    --  between Header_End and Meta_End, so the 1 MiB header image no
    --  longer bounds the chunk count.
+
+   --  Emit one planned group: old-style symbol table or a version-2
+   --  header with compact/dense links, followed by any dense regions.
+   procedure Emit_Group
+     (Img    : in out Byte_Buffer;
+      Last   : in out Natural;
+      G      : Natural;
+      Layout : Hdf5_Spot.Writer.Multi_Layout;
+      Attrs  : Hdf5_Spot.Writer.Attr_In_Array;
+      Error  : out Error_Kind)
+   is
+      GP : Hdf5_Spot.Writer.Group_Plan renames Layout.Groups (G);
+      E  : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if GP.New_Style then
+         Hdf5_Spot.Writer.Encode_Group_Header_New
+           (Img, Last, GP.Links, GP.N_Links, GP.N_Attrs, Attrs,
+            GP.Attr_Idx,
+            GP.Link_Region.Heap_Addr, GP.Link_Region.Btree_Addr,
+            GP.Link_Region.Present,
+            GP.Attr_Region.Heap_Addr, GP.Attr_Region.Btree_Addr,
+            GP.Attr_Region.Present, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if GP.Link_Region.Present then
+            Hdf5_Spot.Writer.Encode_Link_Region
+              (Img, Last, GP.Links, GP.N_Links,
+               GP.Link_Region.Heap_Addr, GP.Link_Region.Block_Addr,
+               GP.Link_Region.Btree_Addr, GP.Link_Region.Node_Addr,
+               GP.Link_Region.Block_Size, GP.Link_Region.Node_Size, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end if;
+         if GP.Attr_Region.Present then
+            Hdf5_Spot.Writer.Encode_Attr_Region
+              (Img, Last, Attrs, GP.Attr_Idx, GP.N_Attrs,
+               GP.Attr_Region.Heap_Addr, GP.Attr_Region.Block_Addr,
+               GP.Attr_Region.Btree_Addr, GP.Attr_Region.Node_Addr,
+               GP.Attr_Region.Block_Size, GP.Attr_Region.Node_Size, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end if;
+      else
+         Hdf5_Spot.Writer.Encode_Group_Header_Attrs
+           (Img, Last, GP.Btree_Addr, GP.Heap_Addr,
+            GP.N_Attrs, Attrs, GP.Attr_Idx, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         Hdf5_Spot.Writer.Encode_Btree_1
+           (Img, Last, GP.Snod_Addr, GP.Links (GP.N_Links).Heap_Off, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         Hdf5_Spot.Writer.Encode_Snod_N
+           (Img, Last, GP.Links, GP.N_Links, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         Hdf5_Spot.Writer.Encode_Heap_Multi
+           (Img, Last, GP.Links, GP.N_Links, GP.Heap_Seg,
+            GP.Heap_Seg_Len, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end if;
+      Error := None;
+   end Emit_Group;
+
+   --  Emit one planned dataset header and its dense attribute region.
+   procedure Emit_Dataset
+     (Img       : in out Byte_Buffer;
+      Last      : in out Natural;
+      Spec      : Dataset_Spec;
+      Plan      : Hdf5_Spot.Writer.Dataset_Plan;
+      Data_Addr : File_Offset;
+      Attrs     : Hdf5_Spot.Writer.Attr_In_Array;
+      Error     : out Error_Kind)
+   is
+      E : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if Plan.New_Style then
+         Hdf5_Spot.Writer.Encode_Dataset_Header_V2_Attrs
+           (Img, Last, Spec.Rank, Spec.Dims,
+            Spec.D_Class, Spec.D_Flags, Spec.D_Size,
+            Data_Addr, Plan.Data_Size, Plan.Is_Chunked,
+            Plan.Chunk_Dims, Plan.Chunk_Btree_Addr,
+            Plan.Chunk_Filter, Plan.Chunk_Level,
+            Plan.N_Attrs, Attrs, Plan.Attr_Idx,
+            Plan.Attr_Region.Heap_Addr, Plan.Attr_Region.Btree_Addr,
+            Plan.Attr_Region.Present, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Plan.Attr_Region.Present then
+            Hdf5_Spot.Writer.Encode_Attr_Region
+              (Img, Last, Attrs, Plan.Attr_Idx, Plan.N_Attrs,
+               Plan.Attr_Region.Heap_Addr, Plan.Attr_Region.Block_Addr,
+               Plan.Attr_Region.Btree_Addr, Plan.Attr_Region.Node_Addr,
+               Plan.Attr_Region.Block_Size, Plan.Attr_Region.Node_Size, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end if;
+      else
+         Hdf5_Spot.Writer.Encode_Dataset_Header_Attrs
+           (Img, Last, Spec.Rank, Spec.Dims,
+            Spec.D_Class, Spec.D_Flags, Spec.D_Size,
+            Data_Addr, Plan.Data_Size, Plan.Is_Chunked,
+            Plan.Chunk_Dims, Plan.Chunk_Btree_Addr,
+            Plan.Chunk_Filter, Plan.Chunk_Level,
+            Plan.N_Attrs, Attrs, Plan.Attr_Idx, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end if;
+      Error := None;
+   end Emit_Dataset;
+
    procedure Write_Streamed_Multi
      (File_Path  : String;
       N_Groups   : Natural;
@@ -3284,38 +3418,7 @@ package body Hdf5_Spot.Groups is
          return;
       end if;
       for G in 1 .. Layout.N_Groups loop
-         Encode_Group_Header_Attrs
-           (Img, Last, Layout.Groups (G).Btree_Addr,
-            Layout.Groups (G).Heap_Addr,
-            Layout.Groups (G).N_Attrs, Attrs,
-            Layout.Groups (G).Attr_Idx, E);
-         if E /= None then
-            Stream_File.Close (H);
-            Error := E;
-            return;
-         end if;
-         Encode_Btree_1
-           (Img, Last, Layout.Groups (G).Snod_Addr,
-            Layout.Groups (G).Links
-              (Layout.Groups (G).N_Links).Heap_Off, E);
-         if E /= None then
-            Stream_File.Close (H);
-            Error := E;
-            return;
-         end if;
-         Encode_Snod_N
-           (Img, Last, Layout.Groups (G).Links,
-            Layout.Groups (G).N_Links, E);
-         if E /= None then
-            Stream_File.Close (H);
-            Error := E;
-            return;
-         end if;
-         Encode_Heap_Multi
-           (Img, Last, Layout.Groups (G).Links,
-            Layout.Groups (G).N_Links,
-            Layout.Groups (G).Heap_Seg,
-            Layout.Groups (G).Heap_Seg_Len, E);
+         Emit_Group (Img, Last, G, Layout, Attrs, E);
          if E /= None then
             Stream_File.Close (H);
             Error := E;
@@ -3326,17 +3429,9 @@ package body Hdf5_Spot.Groups is
          declare
             S : constant Natural := Spec_Idx (D);
          begin
-            Encode_Dataset_Header_Attrs
-              (Img, Last, Specs (S).Rank, Specs (S).Dims,
-               Specs (S).D_Class, Specs (S).D_Flags, Specs (S).D_Size,
-               Data_Addrs (D), Layout.Datasets (D).Data_Size,
-               Layout.Datasets (D).Is_Chunked,
-               Layout.Datasets (D).Chunk_Dims,
-               Layout.Datasets (D).Chunk_Btree_Addr,
-               Layout.Datasets (D).Chunk_Filter,
-               Layout.Datasets (D).Chunk_Level,
-               Layout.Datasets (D).N_Attrs, Attrs,
-               Layout.Datasets (D).Attr_Idx, E);
+            Emit_Dataset
+              (Img, Last, Specs (S), Layout.Datasets (D), Data_Addrs (D),
+               Attrs, E);
             if E /= None then
                Stream_File.Close (H);
                Error := E;
@@ -3602,50 +3697,7 @@ package body Hdf5_Spot.Groups is
       end if;
       for G in 1 .. Max_Write_Groups loop
          exit when G > Layout.N_Groups;
-         Encode_Group_Header_Attrs
-           (Img, Last, Layout.Groups (G).Btree_Addr,
-            Layout.Groups (G).Heap_Addr,
-            Layout.Groups (G).N_Attrs, WAttrs,
-            Layout.Groups (G).Attr_Idx, E);
-         if E /= None then
-            Error := E;
-            return;
-         end if;
-         if File_Offset (Last) /= Layout.Groups (G).Btree_Addr then
-            Error := Bad_Layout;
-            return;
-         end if;
-         --  Group B-tree key is the heap offset of the last
-         --  (greatest) link in the child SNOD (HDF5 name order;
-         --  single-link groups keep 8).
-         Encode_Btree_1
-           (Img, Last, Layout.Groups (G).Snod_Addr,
-            Layout.Groups (G).Links
-              (Layout.Groups (G).N_Links).Heap_Off, E);
-         if E /= None then
-            Error := E;
-            return;
-         end if;
-         if File_Offset (Last) /= Layout.Groups (G).Snod_Addr then
-            Error := Bad_Layout;
-            return;
-         end if;
-         Encode_Snod_N
-           (Img, Last, Layout.Groups (G).Links,
-            Layout.Groups (G).N_Links, E);
-         if E /= None then
-            Error := E;
-            return;
-         end if;
-         if File_Offset (Last) /= Layout.Groups (G).Heap_Addr then
-            Error := Bad_Layout;
-            return;
-         end if;
-         Encode_Heap_Multi
-           (Img, Last, Layout.Groups (G).Links,
-            Layout.Groups (G).N_Links,
-            Layout.Groups (G).Heap_Seg,
-            Layout.Groups (G).Heap_Seg_Len, E);
+         Emit_Group (Img, Last, G, Layout, WAttrs, E);
          if E /= None then
             Error := E;
             return;
@@ -3703,19 +3755,9 @@ package body Hdf5_Spot.Groups is
                Error := Bad_Layout;
                return;
             end if;
-            Encode_Dataset_Header_Attrs
-              (Img, Last, Datasets (Found).Rank,
-               Datasets (Found).Dims, Datasets (Found).D_Class,
-               Datasets (Found).D_Flags, Datasets (Found).D_Size,
-               Layout.Datasets (D).Data_Addr,
-               Layout.Datasets (D).Data_Size,
-               Layout.Datasets (D).Is_Chunked,
-               Layout.Datasets (D).Chunk_Dims,
-               Layout.Datasets (D).Chunk_Btree_Addr,
-               Layout.Datasets (D).Chunk_Filter,
-               Layout.Datasets (D).Chunk_Level,
-               Layout.Datasets (D).N_Attrs, WAttrs,
-               Layout.Datasets (D).Attr_Idx, E);
+            Emit_Dataset
+              (Img, Last, Datasets (Found), Layout.Datasets (D),
+               Layout.Datasets (D).Data_Addr, WAttrs, E);
             if E /= None then
                Error := E;
                return;

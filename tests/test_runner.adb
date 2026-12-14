@@ -17,6 +17,7 @@ with Writer_Cases;
 with Chunked_Cases;
 with V2_Cases;
 with Dense_Cases;
+with Dense_Write_Cases;
 with Chunk_Index_Cases;
 with Shared_Cases;
 with Compact_Cases;
@@ -33,6 +34,7 @@ procedure Test_Runner is
       S.Add_Test (Chunked_Cases.Suite);
       S.Add_Test (V2_Cases.Suite);
       S.Add_Test (Dense_Cases.Suite);
+      S.Add_Test (Dense_Write_Cases.Suite);
       S.Add_Test (Chunk_Index_Cases.Suite);
       S.Add_Test (Shared_Cases.Suite);
       S.Add_Test (Compact_Cases.Suite);

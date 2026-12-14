@@ -5,6 +5,56 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+### Added
+
+- Dense (fractal-heap) writes for group links and attributes. A
+  group with 9..16 links, dense attributes, or no links is written
+  as a new-style group: version-2 object header, Group Info and Link
+  Info messages, compact link messages up to eight links, and above
+  that one managed fractal-heap direct block plus a depth-0 version-2
+  B-tree name index (type 5). Empty groups are now written.
+- Dense attributes: 9..64 attributes on one object use a version-2
+  header with Attribute Info, version-3 attribute bodies in a
+  fractal heap, and a depth-0 type-8 name index. The per-file cap
+  rises from 64 to 256; eight or fewer attributes stay inline.
+- `Hdf5_Spot.Dense_Write` (SPARK-On): FRHP, FHDB, BTHD, and BTLF
+  encoders, managed heap IDs, Jenkins name ordering, and the
+  block/node size arithmetic. Checksums mirror libhdf5 (FRHP over
+  142 bytes, BTHD over 34, a leaf over its used bytes, direct blocks
+  over the whole block with the field zeroed).
+- `Writer.Encode_Group_Header_New`, `Encode_Link_Region`,
+  `Encode_Attr_Region`, and `Encode_Dataset_Header_V2_Attrs`;
+  `Group_New_Style`/`Dataset_New_Style` policy predicates;
+  `Max_Group_Links` = 16 and `Max_Inline_Attrs` = 8.
+- `examples/write_dense` (streamed and contiguous planner modes) and
+  `tests/e2e_c_dense_write` (15 links and 64+9 attributes through
+  the C ABI).
+- AUnit `Dense_Write_Cases` (8 routines) and E2E/compat checks for
+  dense writes against h5py, h5dump, h5ls, h5stat, and our reader.
+
+### Changed
+
+- `Max_Write_Attrs` is 256 per file and `Max_Attrs_Per_Object` is 64;
+  `Child_Array` grows to `Max_Group_Links` and `Child_Link` carries
+  `Has_Symbol_Table` so links to new-style child groups use SNOD
+  cache type 0.
+- The planner computes final header and dense-region sizes after
+  attribute placement; `Multi_Layout` gains region addresses and
+  sizes. The metadata image still caps at 1 MiB.
+- Dense storage is one managed direct block (at most 65,536 bytes of
+  objects) and a depth-0 name index; filtered heaps, indirect-root
+  heaps, deeper indexes, and the huge-object B-tree remain later
+  milestones. Larger sets are rejected as `Unsupported` before any
+  byte is written.
+
+### Verification
+
+- AUnit 115/115; E2E oracle 168/168; differential compat 109/109.
+- Proof: flow 684 checks, Silver 4,110 checks, zero unproved,
+  peak engine RSS 964 MiB under the 8 GiB per-tool cap.
+
 ## [0.18.0] - 2026-12-13
 
 ### Added

@@ -395,16 +395,16 @@ package body Writer_Cases is
       Links (1) :=
         (Name_Len => 1, Name => N1, Heap_Off => 8,
          Child_Addr => 1000, Is_Group => False,
-         Child_Btree => 0, Child_Heap => 0);
+         Has_Symbol_Table => False, Child_Btree => 0, Child_Heap => 0);
       Links (2) :=
         (Name_Len => 1, Name => N2, Heap_Off => 16,
          Child_Addr => 2000, Is_Group => False,
-         Child_Btree => 0, Child_Heap => 0);
+         Has_Symbol_Table => False, Child_Btree => 0, Child_Heap => 0);
       for I in 3 .. Snod_Links loop
          Links (I) :=
            (Name_Len => 0, Name => [others => 0], Heap_Off => 0,
-            Child_Addr => 0, Is_Group => False, Child_Btree => 0,
-            Child_Heap => 0);
+            Child_Addr => 0, Is_Group => False,
+            Has_Symbol_Table => False, Child_Btree => 0, Child_Heap => 0);
       end loop;
       --  Planner sorts children by name; encoder writes given order.
       Encode_Snod_N (Buf, Last, Links, 2, Error);
@@ -466,7 +466,8 @@ package body Writer_Cases is
       D (2).Path_Len := 1;
       Set_Path (D (2).Path, "b");
       Plan_Multi_File (1, G, 2, D, 0, No_Attrs, No_Stored, No_First, L, Error);
-      Assert (Error = Unsupported, "empty group deferred");
+      Assert (Error = None, "empty group accepted, got " & Error'Image);
+      Assert (L.Groups (2).New_Style, "empty group is new-style");
       --  Nine datasets in root exceed the 8-link SNOD child.
       for I in 1 .. 8 loop
          D (I).Path_Len := 2;
@@ -794,7 +795,11 @@ package body Writer_Cases is
            Unsigned_8 (Character'Pos ('a') + Unsigned_8 (K));
       end loop;
       Plan_Multi_File (0, G, 1, D, 9, A, No_Stored, No_First, L, Error);
-      Assert (Error = Unsupported, "9 attrs on one object refused");
+      Assert (Error = None, "9 attrs on one object accepted, got "
+              & Error'Image);
+      Assert (L.Groups (1).New_Style, "dense attributes force v2");
+      Assert (L.Groups (1).Attr_Region.Present,
+              "dense attribute region placed");
    end Test_Attr_Refusals;
 
    procedure Test_Attr_Round_Trip (T : in out Case_T) is
@@ -1278,7 +1283,11 @@ package body Writer_Cases is
       --  A filter on a contiguous dataset is malformed.
       D (1).Chunk_Filter := Filter_Deflate;
       Plan_Multi_File (0, G, 1, D, 0, No_Attrs, Store, No_First, L, Error);
-      Assert (Error = Bad_Layout, "filter needs chunks");
+      Assert (Error = Bad_Layout,
+              "filter needs chunks, got " & Error'Image
+              & " n=" & Natural'Image (L.Datasets (1).Chunk_Count)
+              & " filt=" & Hdf5_Spot.Writer.Filter_Kind'Image
+                (L.Datasets (1).Chunk_Filter));
 
       --  Level above 9 is malformed.
       D (1).Chunk_Filter := Filter_Shuffle_Deflate;

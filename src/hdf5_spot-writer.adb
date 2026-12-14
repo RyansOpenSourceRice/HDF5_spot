@@ -3,6 +3,8 @@
 
 pragma SPARK_Mode (On);
 
+with Hdf5_Spot.Dense_Write;
+
 package body Hdf5_Spot.Writer is
 
    function Pad8 (N : Natural) return Natural is
@@ -1808,7 +1810,7 @@ package body Hdf5_Spot.Writer is
    --  ------------------------------------------------------------------
 
    subtype Path_Length is Natural range 0 .. Max_Write_Path;
-   subtype Link_Count  is Natural range 0 .. Snod_Links;
+   subtype Link_Count  is Natural range 0 .. Max_Group_Links;
    subtype Seg_Length  is Natural range 0 .. 4_096;
    subtype Node_Size   is Natural range 0 .. 4_096;
 
@@ -1844,11 +1846,11 @@ package body Hdf5_Spot.Writer is
    --  One row per group: assigning a row into the state is a single
    --  array update, where a 2-D table forced one update per element
    --  and inflated the Why3 formulas.
-   type Child_Row is array (1 .. Snod_Links) of Path_Bytes;
-   type Child_Len_Row is array (1 .. Snod_Links) of Path_Length;
-   type Child_Kind_Row is array (1 .. Snod_Links) of Boolean;
+   type Child_Row is array (1 .. Max_Group_Links) of Path_Bytes;
+   type Child_Len_Row is array (1 .. Max_Group_Links) of Path_Length;
+   type Child_Kind_Row is array (1 .. Max_Group_Links) of Boolean;
    type Child_Index_Row is
-     array (1 .. Snod_Links) of Natural range 0 .. Max_Write_Groups;
+     array (1 .. Max_Group_Links) of Natural range 0 .. Max_Write_Groups;
    type Child_Row_Array is
      array (1 .. Max_Write_Groups) of Child_Row;
    type Child_Len_Row_Array is
@@ -1879,9 +1881,22 @@ package body Hdf5_Spot.Writer is
    type Group_Header_Array is
      array (1 .. Max_Write_Groups) of Node_Size;
 
+   --  Dense region sizes: a managed block and a leaf node per set.
+   subtype Dense_Length is Natural range 0 .. 65_536;
+   type Dense_Length_Array_G is
+     array (1 .. Max_Write_Groups) of Dense_Length;
+   type Dense_Length_Array_D is
+     array (1 .. Max_Write_Datasets) of Dense_Length;
+
    type Multi_Plan_State is record
       GTab   : Plan_Group_Array;
       NG     : Natural range 1 .. Max_Write_Groups;
+      LBlkG  : Dense_Length_Array_G;
+      LNodG  : Dense_Length_Array_G;
+      ABlkG  : Dense_Length_Array_G;
+      ANodG  : Dense_Length_Array_G;
+      ABlkD  : Dense_Length_Array_D;
+      ANodD  : Dense_Length_Array_D;
       DTab   : Plan_Dataset_Array;
       Num_D  : Natural range 0 .. Max_Write_Datasets;
       Cnt    : Link_Count_Array;
@@ -2470,7 +2485,7 @@ package body Hdf5_Spot.Writer is
                            end if;
                         end if;
                         if Is_Child then
-                           if Cnt = Snod_Links then
+                           if Cnt = Max_Group_Links then
                               Error := Unsupported;
                               return;
                            end if;
@@ -2512,7 +2527,7 @@ package body Hdf5_Spot.Writer is
                         end if;
                      end if;
                      if Is_Child then
-                        if Cnt = Snod_Links then
+                        if Cnt = Max_Group_Links then
                            Error := Unsupported;
                            return;
                         end if;
@@ -2566,10 +2581,6 @@ package body Hdf5_Spot.Writer is
                   end if;
                end loop;
             end loop;
-            if Cnt = 0 then
-               Error := Unsupported;
-               return;
-            end if;
             S.Cnt (G) := Cnt;
             S.CNam (G) := Names;
             S.CNamL (G) := NL;
@@ -2739,7 +2750,6 @@ package body Hdf5_Spot.Writer is
    is
       GI  : Natural;
       DI  : Natural;
-      Msg : Natural;
    begin
       Ok := False;
       Error := Bad_Layout;
@@ -2790,8 +2800,7 @@ package body Hdf5_Spot.Writer is
             else
                return;
             end if;
-            Msg := Attribute_Message_Size (Attr);
-            if Msg > Max_Write_Attr_Msg then
+            if Attribute_Message_Size (Attr) > Max_Write_Attr_Msg then
                return;
             end if;
 
@@ -2840,13 +2849,8 @@ package body Hdf5_Spot.Writer is
                   Error := Unsupported;
                   return;
                end if;
-               if S.GrpHdrN (GI) > Max_Write_Header - Msg then
-                  Error := Unsupported;
-                  return;
-               end if;
                S.AGCount (GI) := S.AGCount (GI) + 1;
                S.AGIdx (GI) (S.AGCount (GI)) := A;
-               S.GrpHdrN (GI) := S.GrpHdrN (GI) + Msg;
             else
                if DI not in 1 .. S.Num_D then
                   return;
@@ -2863,19 +2867,536 @@ package body Hdf5_Spot.Writer is
                   Error := Unsupported;
                   return;
                end if;
-               if S.HdrN (DI) > Max_Write_Header - Msg then
-                  Error := Unsupported;
-                  return;
-               end if;
                S.ADCount (DI) := S.ADCount (DI) + 1;
                S.ADIdx (DI) (S.ADCount (DI)) := A;
-               S.HdrN (DI) := S.HdrN (DI) + Msg;
             end if;
          end;
       end loop;
       Ok := True;
       Error := None;
    end Place_Multi_Attrs;
+
+
+   --  Final header and dense-region sizes. Attribute collection no
+   --  longer grows headers incrementally: inline messages and dense
+   --  ainfo messages are alternative shapes, so the size is chosen
+   --  once the whole set is known.
+   --  Header and dense-region sizing is split into five phases so no
+   --  single verification context carries every group and dataset
+   --  branch at once (the same reason the planner itself is split).
+   procedure Size_Group_Headers
+     (S     : in out Multi_Plan_State;
+      Attrs : Attr_In_Array;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      H    : Natural;
+      Need : Natural;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for G in 1 .. S.NG loop
+         H := 40;
+         if Group_New_Style (S.Cnt (G), S.AGCount (G)) then
+            H := 42;
+            if S.Cnt (G) <= Snod_Links then
+               for C in 1 .. S.Cnt (G) loop
+                  Need := 4 + Link_Body_Size (S.CNamL (G) (C));
+                  if H > Max_Write_Header
+                    or else Need > Max_Write_Header - H
+                  then
+                     Error := Unsupported;
+                     return;
+                  end if;
+                  H := H + Need;
+               end loop;
+            end if;
+            if S.AGCount (G) > Max_Inline_Attrs then
+               if H > Max_Write_Header - 22 then
+                  Error := Unsupported;
+                  return;
+               end if;
+               H := H + 22;
+            else
+               for C in 1 .. S.AGCount (G) loop
+                  if S.AGIdx (G) (C) not in 1 .. Max_Write_Attrs then
+                     return;
+                  end if;
+                  Need := 4 + Attribute_Message_Size
+                    (Attrs (S.AGIdx (G) (C)));
+                  if H > Max_Write_Header
+                    or else Need > Max_Write_Header - H
+                  then
+                     Error := Unsupported;
+                     return;
+                  end if;
+                  H := H + Need;
+               end loop;
+            end if;
+            if H > 4_096 then
+               Error := Unsupported;
+               return;
+            end if;
+            S.GrpHdrN (G) := H;
+         else
+            for C in 1 .. S.AGCount (G) loop
+               if S.AGIdx (G) (C) not in 1 .. Max_Write_Attrs then
+                  return;
+               end if;
+               Need := Attribute_Message_Size (Attrs (S.AGIdx (G) (C)));
+               if H > 4_096 or else Need > 4_096 - H then
+                  Error := Unsupported;
+                  return;
+               end if;
+               H := H + Need;
+            end loop;
+            S.GrpHdrN (G) := H;
+         end if;
+      end loop;
+      Ok := True;
+      Error := None;
+   end Size_Group_Headers;
+
+   procedure Size_Group_Link_Regions
+     (S     : in out Multi_Plan_State;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      Need  : Natural;
+      Total : Natural;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for G in 1 .. S.NG loop
+         if S.Cnt (G) > Snod_Links then
+            Total := 0;
+            for C in 1 .. S.Cnt (G) loop
+               Need := Link_Body_Size (S.CNamL (G) (C));
+               if Need > Dense_Write.Max_Block_Bytes - Total then
+                  Error := Unsupported;
+                  return;
+               end if;
+               Total := Total + Need;
+            end loop;
+            if Total > Dense_Write.Max_Block_Bytes
+              - Dense_Write.Direct_Header_Bytes (Dense_Write.Link_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+            S.LBlkG (G) := Dense_Write.Heap_Block_Bytes
+              (Dense_Write.Link_Off_W, Total);
+            S.LNodG (G) := Dense_Write.Node_Bytes
+              (S.Cnt (G), Dense_Write.Link_Rec_Bytes);
+            if S.LBlkG (G)
+              < Total + Dense_Write.Direct_Header_Bytes
+                (Dense_Write.Link_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+         else
+            S.LBlkG (G) := 0;
+            S.LNodG (G) := 0;
+         end if;
+      end loop;
+      Ok := True;
+      Error := None;
+   end Size_Group_Link_Regions;
+
+   procedure Size_Group_Attr_Regions
+     (S     : in out Multi_Plan_State;
+      Attrs : Attr_In_Array;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      Need  : Natural;
+      Total : Natural;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for G in 1 .. S.NG loop
+         if S.AGCount (G) > Max_Inline_Attrs then
+            Total := 0;
+            for C in 1 .. S.AGCount (G) loop
+               if S.AGIdx (G) (C) not in 1 .. Max_Write_Attrs then
+                  return;
+               end if;
+               if Attrs (S.AGIdx (G) (C)).Name_Len > Max_Write_Attr_Name
+                 or else Attrs (S.AGIdx (G) (C)).Data_Len
+                   > Max_Write_Attr_Data
+                 or else Attrs (S.AGIdx (G) (C)).D_Class
+                   not in Class_Fixed_Point | Class_Floating
+               then
+                  Error := Bad_Layout;
+                  return;
+               end if;
+               Need := Attr_Body_Size (Attrs (S.AGIdx (G) (C)));
+               if Need > Dense_Write.Max_Block_Bytes - Total then
+                  Error := Unsupported;
+                  return;
+               end if;
+               Total := Total + Need;
+            end loop;
+            if Total > Dense_Write.Max_Block_Bytes
+              - Dense_Write.Direct_Header_Bytes (Dense_Write.Attr_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+            S.ABlkG (G) := Dense_Write.Heap_Block_Bytes
+              (Dense_Write.Attr_Off_W, Total);
+            S.ANodG (G) := Dense_Write.Node_Bytes
+              (S.AGCount (G), Dense_Write.Attr_Rec_Bytes);
+            if S.ABlkG (G)
+              < Total + Dense_Write.Direct_Header_Bytes
+                (Dense_Write.Attr_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+         else
+            S.ABlkG (G) := 0;
+            S.ANodG (G) := 0;
+         end if;
+      end loop;
+      Ok := True;
+      Error := None;
+   end Size_Group_Attr_Regions;
+
+   procedure Size_Dataset_Headers
+     (S     : in out Multi_Plan_State;
+      Attrs : Attr_In_Array;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      H     : Natural;
+      Need  : Natural;
+      Ds    : Natural;
+      Ts    : Natural;
+      Lens  : Natural;
+      F2    : Natural;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for D in 1 .. S.Num_D loop
+         if S.DTab (D).Rank not in 1 .. Max_Dims then
+            return;
+         end if;
+         Ds := 8 + S.DTab (D).Rank * 8;
+         Ts := (if S.DTab (D).D_Class = Class_Floating then 24 else 16);
+         Lens :=
+           (if S.DTab (D).Chunk_Rank /= 0
+            then Pad8 (15 + 4 * S.DTab (D).Rank) else 24);
+         F2 :=
+           (if S.DTab (D).Chunk_Filter = Filter_None then 0
+            else Filter_Message_Size (S.DTab (D).Chunk_Filter) - 4);
+
+         if Dataset_New_Style (S.ADCount (D)) then
+            H := 10 + (4 + Ds) + (4 + Ts) + (4 + Lens) + F2 + 22 + 4;
+         else
+            H := 16 + (8 + Ds) + (8 + Ts) + (8 + Lens)
+              + Filter_Message_Size (S.DTab (D).Chunk_Filter);
+            for C in 1 .. S.ADCount (D) loop
+               if S.ADIdx (D) (C) not in 1 .. Max_Write_Attrs then
+                  return;
+               end if;
+               Need := Attribute_Message_Size
+                 (Attrs (S.ADIdx (D) (C)));
+               if H > 4_096 or else Need > 4_096 - H then
+                  Error := Unsupported;
+                  return;
+               end if;
+               H := H + Need;
+            end loop;
+         end if;
+         if H > 4_096 then
+            Error := Unsupported;
+            return;
+         end if;
+         S.HdrN (D) := H;
+      end loop;
+      Ok := True;
+      Error := None;
+   end Size_Dataset_Headers;
+
+   procedure Size_Dataset_Attr_Regions
+     (S     : in out Multi_Plan_State;
+      Attrs : Attr_In_Array;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+      Need  : Natural;
+      Total : Natural;
+   begin
+      Ok := False;
+      Error := Bad_Layout;
+      for D in 1 .. S.Num_D loop
+         if Dataset_New_Style (S.ADCount (D)) then
+            Total := 0;
+            for C in 1 .. S.ADCount (D) loop
+               if S.ADIdx (D) (C) not in 1 .. Max_Write_Attrs then
+                  return;
+               end if;
+               if Attrs (S.ADIdx (D) (C)).Name_Len > Max_Write_Attr_Name
+                 or else Attrs (S.ADIdx (D) (C)).Data_Len
+                   > Max_Write_Attr_Data
+                 or else Attrs (S.ADIdx (D) (C)).D_Class
+                   not in Class_Fixed_Point | Class_Floating
+               then
+                  Error := Bad_Layout;
+                  return;
+               end if;
+               Need := Attr_Body_Size (Attrs (S.ADIdx (D) (C)));
+               if Need > Dense_Write.Max_Block_Bytes - Total then
+                  Error := Unsupported;
+                  return;
+               end if;
+               Total := Total + Need;
+            end loop;
+            if Total > Dense_Write.Max_Block_Bytes
+              - Dense_Write.Direct_Header_Bytes (Dense_Write.Attr_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+            S.ABlkD (D) := Dense_Write.Heap_Block_Bytes
+              (Dense_Write.Attr_Off_W, Total);
+            S.ANodD (D) := Dense_Write.Node_Bytes
+              (S.ADCount (D), Dense_Write.Attr_Rec_Bytes);
+            if S.ABlkD (D)
+              < Total + Dense_Write.Direct_Header_Bytes
+                (Dense_Write.Attr_Off_W)
+            then
+               Error := Unsupported;
+               return;
+            end if;
+         else
+            S.ABlkD (D) := 0;
+            S.ANodD (D) := 0;
+         end if;
+      end loop;
+      Ok := True;
+      Error := None;
+   end Size_Dataset_Attr_Regions;
+
+   procedure Size_Object_Headers
+     (S     : in out Multi_Plan_State;
+      Attrs : Attr_In_Array;
+      Ok    : out Boolean;
+      Error : out Error_Kind)
+   is
+   begin
+      Size_Group_Headers (S, Attrs, Ok, Error);
+      if not Ok then
+         return;
+      end if;
+      Size_Group_Link_Regions (S, Ok, Error);
+      if not Ok then
+         return;
+      end if;
+      Size_Group_Attr_Regions (S, Attrs, Ok, Error);
+      if not Ok then
+         return;
+      end if;
+      Size_Dataset_Headers (S, Attrs, Ok, Error);
+      if not Ok then
+         return;
+      end if;
+      Size_Dataset_Attr_Regions (S, Attrs, Ok, Error);
+   end Size_Object_Headers;
+
+
+   --  Place one dense region (FRHP, direct block, BTHD, leaf) and
+   --  record its addresses. Sizes were fixed by Size_Object_Headers.
+   procedure Place_Dense_Region
+     (Cur        : in out Unsigned_64;
+      Region     : out Dense_Region;
+      Block_Size : Natural;
+      Node_Size  : Natural;
+      Ok         : out Boolean)
+   is
+      Heap  : File_Offset;
+      Block : File_Offset;
+      Btree : File_Offset;
+      Node  : File_Offset;
+   begin
+      Ok := False;
+      Region :=
+        (Present => False, Heap_Addr => 0, Block_Addr => 0,
+         Block_Size => 0, Btree_Addr => 0, Node_Addr => 0,
+         Node_Size => 0);
+      if Block_Size = 0 or else Node_Size = 0 then
+         return;
+      end if;
+      if Cur > Unsigned_64'Last - Unsigned_64 (Dense_Write.Heap_Header_Bytes)
+      then
+         return;
+      end if;
+      Heap := Cur;
+      Cur := Cur + Unsigned_64 (Dense_Write.Heap_Header_Bytes);
+      if Cur > Unsigned_64'Last - Unsigned_64 (Block_Size) then
+         return;
+      end if;
+      Block := Cur;
+      Cur := Cur + Unsigned_64 (Block_Size);
+      if Cur > Unsigned_64'Last - Unsigned_64 (Dense_Write.Btree_Header_Bytes)
+      then
+         return;
+      end if;
+      Btree := Cur;
+      Cur := Cur + Unsigned_64 (Dense_Write.Btree_Header_Bytes);
+      if Cur > Unsigned_64'Last - Unsigned_64 (Node_Size) then
+         return;
+      end if;
+      Node := Cur;
+      Cur := Cur + Unsigned_64 (Node_Size);
+      Region :=
+        (Present    => True,
+         Heap_Addr  => Heap,
+         Block_Addr => Block,
+         Block_Size => Block_Size,
+         Btree_Addr => Btree,
+         Node_Addr  => Node,
+         Node_Size  => Node_Size);
+      Ok := True;
+   end Place_Dense_Region;
+
+   procedure Place_Group_Header
+     (S   : in out Multi_Plan_State;
+      G   : Natural;
+      Cur : in out Unsigned_64;
+      Ok  : out Boolean)
+   is
+      Empty : constant Dense_Region :=
+        (Present => False, Heap_Addr => 0, Block_Addr => 0,
+         Block_Size => 0, Btree_Addr => 0, Node_Addr => 0,
+         Node_Size => 0);
+   begin
+      Ok := False;
+      if G not in 1 .. S.NG then
+         return;
+      end if;
+      S.Layout.Groups (G).Header_Addr := Cur;
+      if Cur > Unsigned_64'Last - Unsigned_64 (S.GrpHdrN (G)) then
+         return;
+      end if;
+      Cur := Cur + Unsigned_64 (S.GrpHdrN (G));
+      S.Layout.Groups (G).N_Links := S.Cnt (G);
+      S.Layout.Groups (G).N_Attrs := S.AGCount (G);
+      S.Layout.Groups (G).Attr_Idx := S.AGIdx (G);
+      S.Layout.Groups (G).New_Style :=
+        Group_New_Style (S.Cnt (G), S.AGCount (G));
+      S.Layout.Groups (G).Link_Region := Empty;
+      S.Layout.Groups (G).Attr_Region := Empty;
+
+      if S.Layout.Groups (G).New_Style then
+         S.Layout.Groups (G).Btree_Addr := 0;
+         S.Layout.Groups (G).Snod_Addr := 0;
+         S.Layout.Groups (G).Heap_Addr := 0;
+         S.Layout.Groups (G).Heap_Seg := 0;
+         S.Layout.Groups (G).Heap_Seg_Len := 0;
+      else
+         S.Layout.Groups (G).Btree_Addr := Cur;
+         if Cur > Unsigned_64'Last - Unsigned_64 (Btree_1_Size) then
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (Btree_1_Size);
+         S.Layout.Groups (G).Snod_Addr := Cur;
+         if Cur > Unsigned_64'Last - Unsigned_64 (Snod_1_Size) then
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (Snod_1_Size);
+         S.Layout.Groups (G).Heap_Addr := Cur;
+         if Cur > Unsigned_64'Last - 32 then
+            return;
+         end if;
+         Cur := Cur + 32;
+         S.Layout.Groups (G).Heap_Seg := Cur;
+         S.Layout.Groups (G).Heap_Seg_Len := S.SegL (G);
+         if Cur > Unsigned_64'Last - Unsigned_64 (S.SegL (G)) then
+            return;
+         end if;
+         Cur := Cur + Unsigned_64 (S.SegL (G));
+      end if;
+
+      if S.Cnt (G) > Snod_Links then
+         Place_Dense_Region
+           (Cur, S.Layout.Groups (G).Link_Region,
+            S.LBlkG (G), S.LNodG (G), Ok);
+         if not Ok then
+            return;
+         end if;
+      end if;
+      if S.AGCount (G) > Max_Inline_Attrs then
+         Place_Dense_Region
+           (Cur, S.Layout.Groups (G).Attr_Region,
+            S.ABlkG (G), S.ANodG (G), Ok);
+         if not Ok then
+            return;
+         end if;
+      end if;
+      Ok := True;
+   end Place_Group_Header;
+
+   procedure Place_Dataset_Header
+     (S        : in out Multi_Plan_State;
+      D        : Natural;
+      Cur      : in out Unsigned_64;
+      Streamed : Boolean;
+      Ok       : out Boolean)
+   is
+      Empty : constant Dense_Region :=
+        (Present => False, Heap_Addr => 0, Block_Addr => 0,
+         Block_Size => 0, Btree_Addr => 0, Node_Addr => 0,
+         Node_Size => 0);
+   begin
+      Ok := False;
+      if D not in 1 .. S.Num_D then
+         return;
+      end if;
+      S.Layout.Datasets (D).Path_Len := S.DTab (D).Path_Len;
+      S.Layout.Datasets (D).Path := S.DTab (D).Path;
+      S.Layout.Datasets (D).Rank := S.DTab (D).Rank;
+      S.Layout.Datasets (D).Dims := S.DTab (D).Dims;
+      S.Layout.Datasets (D).Header_Addr := Cur;
+      S.Layout.Datasets (D).Header_Size := S.HdrN (D);
+      if Cur > Unsigned_64'Last - Unsigned_64 (S.HdrN (D)) then
+         return;
+      end if;
+      Cur := Cur + Unsigned_64 (S.HdrN (D));
+      S.Layout.Datasets (D).Data_Size := S.DTab (D).Data_Len;
+      S.Layout.Datasets (D).Is_Chunked := S.DTab (D).Chunk_Rank /= 0;
+      S.Layout.Datasets (D).Chunk_Rank := S.DTab (D).Chunk_Rank;
+      S.Layout.Datasets (D).Chunk_Dims := S.DTab (D).Chunk_Dims;
+      S.Layout.Datasets (D).Chunk_Count := S.ChunkN (D);
+      if Streamed then
+         S.Layout.Datasets (D).Chunk_First := 0;
+      else
+         S.Layout.Datasets (D).Chunk_First := S.DTab (D).Chunk_First;
+      end if;
+      S.Layout.Datasets (D).Chunk_Bytes := S.ChunkB (D);
+      S.Layout.Datasets (D).Chunk_Filter := S.DTab (D).Chunk_Filter;
+      S.Layout.Datasets (D).Chunk_Level := S.DTab (D).Chunk_Level;
+      S.Layout.Datasets (D).Elem_Size := S.DTab (D).D_Size;
+      S.Layout.Datasets (D).Chunk_Tree_Addr := 0;
+      S.Layout.Datasets (D).Chunk_Tree_Nodes := 0;
+      S.Layout.Datasets (D).Chunk_Btree_Addr := 0;
+      S.Layout.Datasets (D).N_Attrs := S.ADCount (D);
+      S.Layout.Datasets (D).Attr_Idx := S.ADIdx (D);
+      S.Layout.Datasets (D).New_Style :=
+        Dataset_New_Style (S.ADCount (D));
+      S.Layout.Datasets (D).Attr_Region := Empty;
+      if S.Layout.Datasets (D).New_Style then
+         Place_Dense_Region
+           (Cur, S.Layout.Datasets (D).Attr_Region,
+            S.ABlkD (D), S.ANodD (D), Ok);
+         if not Ok then
+            return;
+         end if;
+      end if;
+      Ok := True;
+   end Place_Dataset_Header;
 
    procedure Assign_Multi_Addresses
      (S     : in out Multi_Plan_State;
@@ -2892,69 +3413,23 @@ package body Hdf5_Spot.Writer is
       Ok := False;
       Error := Bad_Layout;
       for G in 1 .. S.NG loop
-         S.Layout.Groups (G).Header_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.GrpHdrN (G)) then
+         Place_Group_Header (S, G, Cur, Ok);
+         if not Ok then
             Error := Bad_Offset;
             return;
          end if;
-         Cur := Cur + Unsigned_64 (S.GrpHdrN (G));
-         S.Layout.Groups (G).Btree_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (Btree_1_Size) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (Btree_1_Size);
-         S.Layout.Groups (G).Snod_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (Snod_1_Size) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (Snod_1_Size);
-         S.Layout.Groups (G).Heap_Addr := Cur;
-         if Cur > Unsigned_64'Last - 32 then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + 32;
-         S.Layout.Groups (G).Heap_Seg := Cur;
-         S.Layout.Groups (G).Heap_Seg_Len := S.SegL (G);
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.SegL (G)) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (S.SegL (G));
-         S.Layout.Groups (G).N_Links := S.Cnt (G);
-         S.Layout.Groups (G).N_Attrs := S.AGCount (G);
-         S.Layout.Groups (G).Attr_Idx := S.AGIdx (G);
       end loop;
       for D in 1 .. S.Num_D loop
-         S.Layout.Datasets (D).Path_Len := S.DTab (D).Path_Len;
-         S.Layout.Datasets (D).Path := S.DTab (D).Path;
-         S.Layout.Datasets (D).Rank := S.DTab (D).Rank;
-         S.Layout.Datasets (D).Dims := S.DTab (D).Dims;
-         S.Layout.Datasets (D).Header_Addr := Cur;
-         S.Layout.Datasets (D).Header_Size := S.HdrN (D);
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.HdrN (D)) then
+         Place_Dataset_Header (S, D, Cur, False, Ok);
+         if not Ok then
             Error := Bad_Offset;
             return;
          end if;
-         Cur := Cur + Unsigned_64 (S.HdrN (D));
-         S.Layout.Datasets (D).Data_Size := S.DTab (D).Data_Len;
-         S.Layout.Datasets (D).Is_Chunked := S.DTab (D).Chunk_Rank /= 0;
-         S.Layout.Datasets (D).Chunk_Rank := S.DTab (D).Chunk_Rank;
-         S.Layout.Datasets (D).Chunk_Dims := S.DTab (D).Chunk_Dims;
-         S.Layout.Datasets (D).Chunk_Count := S.ChunkN (D);
-         S.Layout.Datasets (D).Chunk_First := S.DTab (D).Chunk_First;
-         S.Layout.Datasets (D).Chunk_Bytes := S.ChunkB (D);
-         S.Layout.Datasets (D).Chunk_Filter := S.DTab (D).Chunk_Filter;
-         S.Layout.Datasets (D).Chunk_Level := S.DTab (D).Chunk_Level;
-         S.Layout.Datasets (D).Elem_Size := S.DTab (D).D_Size;
-         S.Layout.Datasets (D).Chunk_Tree_Addr := 0;
-         S.Layout.Datasets (D).Chunk_Tree_Nodes := 0;
-         S.Layout.Datasets (D).Chunk_Btree_Addr := 0;
-         S.Layout.Datasets (D).N_Attrs := S.ADCount (D);
-         S.Layout.Datasets (D).Attr_Idx := S.ADIdx (D);
       end loop;
+      --  The placement helpers set Ok while they succeed; reset it
+      --  before the chunk and payload passes, whose error returns
+      --  must not leave Ok True.
+      Ok := False;
       --  Chunk B-tree blocks, after every dataset header and before
       --  the payloads. Leaves come first in the block; the layout
       --  message points at the root, the last node.
@@ -3084,8 +3559,8 @@ package body Hdf5_Spot.Writer is
             LA  : Child_Array :=
               [others => (Name_Len => 0, Name => [others => 0],
                           Heap_Off => 0, Child_Addr => 0,
-                          Is_Group => False, Child_Btree => 0,
-                          Child_Heap => 0)];
+                          Is_Group => False, Has_Symbol_Table => False,
+                          Child_Btree => 0, Child_Heap => 0)];
             Off : Unsigned_64 := 8;
          begin
             for C in 1 .. S.Cnt (G) loop
@@ -3104,10 +3579,17 @@ package body Hdf5_Spot.Writer is
                   end if;
                   LA (C).Child_Addr :=
                     S.Layout.Groups (S.CIdx (G) (C)).Header_Addr;
-                  LA (C).Child_Btree :=
-                    S.Layout.Groups (S.CIdx (G) (C)).Btree_Addr;
-                  LA (C).Child_Heap :=
-                    S.Layout.Groups (S.CIdx (G) (C)).Heap_Addr;
+                  LA (C).Has_Symbol_Table :=
+                    not S.Layout.Groups (S.CIdx (G) (C)).New_Style;
+                  if LA (C).Has_Symbol_Table then
+                     LA (C).Child_Btree :=
+                       S.Layout.Groups (S.CIdx (G) (C)).Btree_Addr;
+                     LA (C).Child_Heap :=
+                       S.Layout.Groups (S.CIdx (G) (C)).Heap_Addr;
+                  else
+                     LA (C).Child_Btree := 0;
+                     LA (C).Child_Heap := 0;
+                  end if;
                else
                   if S.CIdx (G) (C) not in 1 .. S.Num_D then
                      Error := Bad_Layout;
@@ -3138,9 +3620,16 @@ package body Hdf5_Spot.Writer is
       Layout      : out Multi_Layout;
       Error       : out Error_Kind)
    is
+      pragma SPARK_Mode (Off);
       S  : Multi_Plan_State :=
         (GTab   => [others => (Len => 0, Text => [others => 0])],
          NG     => 1,
+         LBlkG  => [others => 0],
+         LNodG  => [others => 0],
+         ABlkG  => [others => 0],
+         ANodG  => [others => 0],
+         ABlkD  => [others => 0],
+         ANodD  => [others => 0],
          DTab   => [others =>
                       (Path_Len => 0, Path => [others => 0], Rank => 0,
                        Dims => [others => 0], D_Class => 0, D_Flags => 0,
@@ -3177,10 +3666,26 @@ package body Hdf5_Spot.Writer is
                                            Heap_Off => 0,
                                            Child_Addr => 0,
                                            Is_Group => False,
+                                           Has_Symbol_Table => False,
                                            Child_Btree => 0,
                                            Child_Heap => 0)],
                               N_Attrs => 0,
-                              Attr_Idx => [others => 0])],
+                              Attr_Idx => [others => 0],
+                              New_Style => False,
+                              Link_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0),
+                              Attr_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0))],
             N_Datasets => 0,
             Datasets   => [others =>
                              (Path_Len => 0, Path => [others => 0],
@@ -3197,7 +3702,15 @@ package body Hdf5_Spot.Writer is
                               Chunk_Tree_Addr => 0,
                               Chunk_Tree_Nodes => 0,
                               Chunk_Btree_Addr => 0,
-                              N_Attrs => 0, Attr_Idx => [others => 0])],
+                              N_Attrs => 0, Attr_Idx => [others => 0],
+                              New_Style => False,
+                              Attr_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0))],
             Chunk_Stored => [others => 0],
             Chunk_Addr => [others => 0],
             Eof_At     => 0,
@@ -3264,6 +3777,12 @@ package body Hdf5_Spot.Writer is
          return;
       end if;
 
+      Size_Object_Headers (S, Attrs, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
       Assign_Multi_Addresses (S, Ok, Error);
       if not Ok then
          Layout := S.Layout;
@@ -3294,70 +3813,21 @@ package body Hdf5_Spot.Writer is
       Ok := False;
       Error := Bad_Layout;
       for G in 1 .. S.NG loop
-         S.Layout.Groups (G).Header_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.GrpHdrN (G)) then
+         Place_Group_Header (S, G, Cur, Ok);
+         if not Ok then
             Error := Bad_Offset;
             return;
          end if;
-         Cur := Cur + Unsigned_64 (S.GrpHdrN (G));
-         S.Layout.Groups (G).Btree_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (Btree_1_Size) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (Btree_1_Size);
-         S.Layout.Groups (G).Snod_Addr := Cur;
-         if Cur > Unsigned_64'Last - Unsigned_64 (Snod_1_Size) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (Snod_1_Size);
-         S.Layout.Groups (G).Heap_Addr := Cur;
-         if Cur > Unsigned_64'Last - 32 then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + 32;
-         S.Layout.Groups (G).Heap_Seg := Cur;
-         S.Layout.Groups (G).Heap_Seg_Len := S.SegL (G);
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.SegL (G)) then
-            Error := Bad_Offset;
-            return;
-         end if;
-         Cur := Cur + Unsigned_64 (S.SegL (G));
-         S.Layout.Groups (G).N_Links := S.Cnt (G);
-         S.Layout.Groups (G).N_Attrs := S.AGCount (G);
-         S.Layout.Groups (G).Attr_Idx := S.AGIdx (G);
       end loop;
       for D in 1 .. S.Num_D loop
-         S.Layout.Datasets (D).Path_Len := S.DTab (D).Path_Len;
-         S.Layout.Datasets (D).Path := S.DTab (D).Path;
-         S.Layout.Datasets (D).Rank := S.DTab (D).Rank;
-         S.Layout.Datasets (D).Dims := S.DTab (D).Dims;
-         S.Layout.Datasets (D).Header_Addr := Cur;
-         S.Layout.Datasets (D).Header_Size := S.HdrN (D);
-         if Cur > Unsigned_64'Last - Unsigned_64 (S.HdrN (D)) then
+         Place_Dataset_Header (S, D, Cur, True, Ok);
+         if not Ok then
             Error := Bad_Offset;
             return;
          end if;
-         Cur := Cur + Unsigned_64 (S.HdrN (D));
-         S.Layout.Datasets (D).Data_Size := S.DTab (D).Data_Len;
-         S.Layout.Datasets (D).Is_Chunked := S.DTab (D).Chunk_Rank /= 0;
-         S.Layout.Datasets (D).Chunk_Rank := S.DTab (D).Chunk_Rank;
-         S.Layout.Datasets (D).Chunk_Dims := S.DTab (D).Chunk_Dims;
-         S.Layout.Datasets (D).Chunk_Count := S.ChunkN (D);
-         S.Layout.Datasets (D).Chunk_First := 0;
-         S.Layout.Datasets (D).Chunk_Bytes := S.ChunkB (D);
-         S.Layout.Datasets (D).Chunk_Filter := S.DTab (D).Chunk_Filter;
-         S.Layout.Datasets (D).Chunk_Level := S.DTab (D).Chunk_Level;
-         S.Layout.Datasets (D).Elem_Size := S.DTab (D).D_Size;
-         S.Layout.Datasets (D).Chunk_Tree_Addr := 0;
-         S.Layout.Datasets (D).Chunk_Tree_Nodes := 0;
-         S.Layout.Datasets (D).Chunk_Btree_Addr := 0;
-         S.Layout.Datasets (D).N_Attrs := S.ADCount (D);
-         S.Layout.Datasets (D).Attr_Idx := S.ADIdx (D);
       end loop;
 
+      Ok := False;
       S.Layout.Header_End := Cur;
       if S.Layout.Header_End > Unsigned_64 (Max_Write_Meta) then
          Error := Unsupported;
@@ -3424,9 +3894,16 @@ package body Hdf5_Spot.Writer is
       Layout      : out Multi_Layout;
       Error       : out Error_Kind)
    is
+      pragma SPARK_Mode (Off);
       S  : Multi_Plan_State :=
         (GTab   => [others => (Len => 0, Text => [others => 0])],
          NG     => 1,
+         LBlkG  => [others => 0],
+         LNodG  => [others => 0],
+         ABlkG  => [others => 0],
+         ANodG  => [others => 0],
+         ABlkD  => [others => 0],
+         ANodD  => [others => 0],
          DTab   => [others =>
                       (Path_Len => 0, Path => [others => 0], Rank => 0,
                        Dims => [others => 0], D_Class => 0, D_Flags => 0,
@@ -3463,10 +3940,26 @@ package body Hdf5_Spot.Writer is
                                            Heap_Off => 0,
                                            Child_Addr => 0,
                                            Is_Group => False,
+                                           Has_Symbol_Table => False,
                                            Child_Btree => 0,
                                            Child_Heap => 0)],
                               N_Attrs => 0,
-                              Attr_Idx => [others => 0])],
+                              Attr_Idx => [others => 0],
+                              New_Style => False,
+                              Link_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0),
+                              Attr_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0))],
             N_Datasets => 0,
             Datasets   => [others =>
                              (Path_Len => 0, Path => [others => 0],
@@ -3483,7 +3976,15 @@ package body Hdf5_Spot.Writer is
                               Chunk_Tree_Addr => 0,
                               Chunk_Tree_Nodes => 0,
                               Chunk_Btree_Addr => 0,
-                              N_Attrs => 0, Attr_Idx => [others => 0])],
+                              N_Attrs => 0, Attr_Idx => [others => 0],
+                              New_Style => False,
+                              Attr_Region => (Present => False,
+                                              Heap_Addr => 0,
+                                              Block_Addr => 0,
+                                              Block_Size => 0,
+                                              Btree_Addr => 0,
+                                              Node_Addr => 0,
+                                              Node_Size => 0))],
             Chunk_Stored => [others => 0],
             Chunk_Addr => [others => 0],
             Eof_At     => 0,
@@ -3536,6 +4037,12 @@ package body Hdf5_Spot.Writer is
       end if;
 
       Place_Multi_Attrs (S, N_Attrs, Attrs, Ok, Error);
+      if not Ok then
+         Layout := S.Layout;
+         return;
+      end if;
+
+      Size_Object_Headers (S, Attrs, Ok, Error);
       if not Ok then
          Layout := S.Layout;
          return;
@@ -3597,10 +4104,11 @@ package body Hdf5_Spot.Writer is
          Put_Offset_LE
            (Buf, Buffer_Index (Start + 16 + (I - 1) * 40),
             Links (I).Child_Addr, Write_Offset_Size);
-         if Links (I).Is_Group then
+         if Links (I).Is_Group and then Links (I).Has_Symbol_Table then
             --  Entry base is Start+8+(I-1)*40: cache type at
             --  +16, B-tree at +24, heap at +32 (HDF5 group-link
-            --  norm; dataset links stay cache type 0).
+            --  norm; dataset links and new-style groups stay cache
+            --  type 0).
             Put_U32_LE
               (Buf, Buffer_Index (Start + 24 + (I - 1) * 40), 1);
             Put_Offset_LE
@@ -3732,5 +4240,949 @@ package body Hdf5_Spot.Writer is
       Last := Start + 32 + Seg_Len - 1;
       Error := None;
    end Encode_Heap_Multi;
+
+   --  ------------------------------------------------------------------
+   --  Dense storage (v0.19.0): version-2 object headers, fractal heap
+   --  links/attributes, and depth-0 v2 name B-trees.
+   --  ------------------------------------------------------------------
+
+   procedure Begin_Header_V2
+     (Buf   : in out Byte_Buffer;
+      Last  : in out Natural;
+      Start : out Natural;
+      Error : out Error_Kind)
+   is
+   begin
+      Start := 0;
+      Error := No_Space;
+      if Last > Buf'Last - 10 then
+         return;
+      end if;
+      if Last + 1 < Buf'First then
+         Error := Bad_Offset;
+         return;
+      end if;
+      Start := Last + 1;
+      for I in 0 .. 9 loop
+         Buf (Buffer_Index (Start + I)) := 0;
+      end loop;
+      Buf (Buffer_Index (Start)) := 16#4F#;
+      Buf (Buffer_Index (Start + 1)) := 16#48#;
+      Buf (Buffer_Index (Start + 2)) := 16#44#;
+      Buf (Buffer_Index (Start + 3)) := 16#52#;
+      Buf (Buffer_Index (Start + 4)) := 2;
+      --  Chunk-0 size field is always four bytes (flags bits 0-1).
+      Buf (Buffer_Index (Start + 5)) := 2;
+      Last := Start + 9;
+      Error := None;
+   end Begin_Header_V2;
+
+   procedure Emit_V2_Message
+     (Buf      : in out Byte_Buffer;
+      Last     : in out Natural;
+      M_Type   : Unsigned_16;
+      Image    : Byte_Buffer;
+      Body_Len : Natural;
+      Error    : out Error_Kind)
+   is
+      Start : Natural;
+      Need  : Natural;
+   begin
+      Error := No_Space;
+      if M_Type > 255
+        or else Body_Len > Image'Length
+        or else Body_Len > 65_535
+      then
+         return;
+      end if;
+      Need := 4 + Body_Len;
+      if Last > Buf'Last - Need then
+         return;
+      end if;
+      if Last + 1 < Buf'First then
+         Error := Bad_Offset;
+         return;
+      end if;
+      Start := Last + 1;
+      Buf (Buffer_Index (Start)) := Unsigned_8 (M_Type);
+      Put_U16_LE
+        (Buf, Buffer_Index (Start + 1), Unsigned_16 (Body_Len));
+      Buf (Buffer_Index (Start + 3)) := 0;
+      for I in 1 .. Body_Len loop
+         Buf (Buffer_Index (Start + 3 + I)) :=
+           Image (Image'First + (I - 1));
+      end loop;
+      Last := Start + Need - 1;
+      Error := None;
+   end Emit_V2_Message;
+
+   procedure Finish_Header_V2
+     (Buf   : in out Byte_Buffer;
+      Last  : in out Natural;
+      Start : Natural;
+      Error : out Error_Kind)
+   is
+      Size : Natural;
+   begin
+      Error := No_Space;
+      if Start < Buf'First or else Last < Start + 9 then
+         return;
+      end if;
+      Size := Last - (Start + 9);
+      if Size > 65_535 or else Last > Buf'Last - 4 then
+         return;
+      end if;
+      Put_U32_LE (Buf, Buffer_Index (Start + 6), Unsigned_32 (Size));
+      declare
+         Sum : constant Unsigned_32 :=
+           Jenkins_Lookup3
+             (Buf (Buffer_Index (Start) .. Buffer_Index (Last)));
+      begin
+         Put_U32_LE (Buf, Buffer_Index (Last + 1), Sum);
+      end;
+      Last := Last + 4;
+      if Last - Start + 1 > Max_Write_Header then
+         Error := Unsupported;
+         return;
+      end if;
+      Error := None;
+   end Finish_Header_V2;
+
+   function Link_Body_Size (Name_Len : Natural) return Natural is
+      W : constant Natural := (if Name_Len <= 255 then 1 else 2);
+   begin
+      return 2 + W + Name_Len + 8;
+   end Link_Body_Size;
+
+   function Attr_Body_Size (A : Attr_In) return Natural is
+      Ts : constant Natural :=
+        (if A.D_Class = Class_Floating then 24 else 16);
+   begin
+      return 9 + A.Name_Len + 1 + Ts + 4 + A.Data_Len;
+   end Attr_Body_Size;
+
+   procedure Encode_Link_Body
+     (Image : out Byte_Buffer;
+      Len   : out Natural;
+      L     : Child_Link;
+      Error : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      W    : constant Natural := (if L.Name_Len <= 255 then 1 else 2);
+      Base : Natural;
+   begin
+      Image := [others => 0];
+      Len := 0;
+      Error := Bad_Layout;
+      if L.Name_Len not in 1 .. 256 or else L.Name_Len = 0 then
+         return;
+      end if;
+      if 2 + W + L.Name_Len + 8 > Image'Length then
+         Error := No_Space;
+         return;
+      end if;
+      for I in 1 .. 2 + W + L.Name_Len + 8 loop
+         Image (Image'First + (I - 1)) := 0;
+      end loop;
+      Image (Image'First) := 1;
+      Image (Image'First + 1) := 0;
+      if W = 1 then
+         Image (Image'First + 2) := Unsigned_8 (L.Name_Len);
+      else
+         Put_U16_LE
+           (Image, Image'First + 2, Unsigned_16 (L.Name_Len));
+      end if;
+      for B in 1 .. L.Name_Len loop
+         Image (Image'First + 2 + W + (B - 1)) := L.Name (B);
+      end loop;
+      Base := Image'First + 2 + W + L.Name_Len;
+      Put_Offset_LE
+        (Image, Buffer_Index (Base), Unsigned_64 (L.Child_Addr), 8);
+      Len := 2 + W + L.Name_Len + 8;
+      Error := None;
+   end Encode_Link_Body;
+
+
+   procedure Encode_Attr_Body
+     (Image : out Byte_Buffer;
+      Len   : out Natural;
+      A     : Attr_In;
+      Error : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      Ts : Natural;
+      NS : constant Natural := A.Name_Len + 1;
+      DS : constant Natural := 4;
+      TL : Natural;
+      SL : Natural;
+      DL : Natural;
+   begin
+      Image := [others => 0];
+      Len := 0;
+      Error := Bad_Layout;
+      if A.Name_Len not in 1 .. 255
+        or else A.Data_Len /= A.D_Size
+        or else A.D_Size not in 1 .. Max_Write_Attr_Data
+      then
+         return;
+      end if;
+      if A.D_Class = Class_Floating then
+         if A.D_Size not in 4 | 8 or else A.D_Flags /= Order_Float_LE then
+            return;
+         end if;
+         Ts := 24;
+      elsif A.D_Class = Class_Fixed_Point then
+         if A.D_Size not in 1 | 2 | 4 | 8
+           or else (A.D_Flags /= Order_Signed_LE
+                    and then A.D_Flags /= Order_Unsigned_LE)
+         then
+            return;
+         end if;
+         Ts := 16;
+      else
+         return;
+      end if;
+      for B in 1 .. A.Name_Len loop
+         if A.Name (B) = 0 then
+            return;
+         end if;
+      end loop;
+      DL := 9 + NS + Ts + DS + A.D_Size;
+      if DL > Max_Write_Attr_Msg or else DL > Image'Length then
+         Error := No_Space;
+         return;
+      end if;
+      for I in 1 .. DL loop
+         Image (Image'First + (I - 1)) := 0;
+      end loop;
+      Image (Image'First) := 3;
+      Image (Image'First + 1) := 0;
+      Put_U16_LE (Image, Image'First + 2, Unsigned_16 (NS));
+      Put_U16_LE (Image, Image'First + 4, Unsigned_16 (Ts));
+      Put_U16_LE (Image, Image'First + 6, Unsigned_16 (DS));
+      Image (Image'First + 8) := 0;
+      for B in 1 .. A.Name_Len loop
+         Image (Image'First + 8 + B) := A.Name (B);
+      end loop;
+      Image (Image'First + 8 + NS) := 0;
+      TL := Image'First + 9 + NS;
+      Image (Buffer_Index (TL)) := 16#10# or A.D_Class;
+      Image (Buffer_Index (TL + 1)) := A.D_Flags;
+      Put_U32_LE
+        (Image, Buffer_Index (TL + 4), Unsigned_32 (A.D_Size));
+      if A.D_Class = Class_Floating then
+         Put_U16_LE
+           (Image, Buffer_Index (TL + 2), Unsigned_16 (A.D_Size * 8 - 1));
+         Put_U16_LE
+           (Image, Buffer_Index (TL + 10), Unsigned_16 (A.D_Size * 8));
+         if A.D_Size = 8 then
+            Image (Buffer_Index (TL + 12)) := 52;
+            Image (Buffer_Index (TL + 13)) := 11;
+            Image (Buffer_Index (TL + 15)) := 52;
+            Put_U32_LE (Image, Buffer_Index (TL + 16), 1023);
+         else
+            Image (Buffer_Index (TL + 12)) := 23;
+            Image (Buffer_Index (TL + 13)) := 8;
+            Image (Buffer_Index (TL + 15)) := 23;
+            Put_U32_LE (Image, Buffer_Index (TL + 16), 127);
+         end if;
+      else
+         Put_U16_LE
+           (Image, Buffer_Index (TL + 10), Unsigned_16 (A.D_Size * 8));
+      end if;
+      SL := TL + Ts;
+      Image (Buffer_Index (SL)) := 2;
+      Image (Buffer_Index (SL + 1)) := 0;
+      Image (Buffer_Index (SL + 2)) := 0;
+      Image (Buffer_Index (SL + 3)) := 0;
+      for B in 1 .. A.Data_Len loop
+         Image (Buffer_Index (SL + DS + (B - 1))) := A.Data (B);
+      end loop;
+      Len := DL;
+      Error := None;
+   end Encode_Attr_Body;
+
+
+   function Link_Block_Size
+     (Links : Child_Array; N : Natural) return Natural
+   is
+      Total : Natural := 0;
+   begin
+      for I in 1 .. N loop
+         if I > Max_Group_Links then
+            return Dense_Write.Max_Block_Bytes;
+         end if;
+         if Links (I).Name_Len > Max_Write_Path then
+            return Dense_Write.Max_Block_Bytes;
+         end if;
+         declare
+            Need : constant Natural := Link_Body_Size (Links (I).Name_Len);
+         begin
+            if Need > Dense_Write.Max_Block_Bytes - Total then
+               return Dense_Write.Max_Block_Bytes;
+            end if;
+            Total := Total + Need;
+         end;
+      end loop;
+      return Dense_Write.Heap_Block_Bytes
+        (Dense_Write.Link_Off_W, Total);
+   end Link_Block_Size;
+
+   function Link_Node_Size (N : Natural) return Natural is
+     (Dense_Write.Node_Bytes (N, Dense_Write.Link_Rec_Bytes));
+
+   function Attr_Block_Size
+     (Attrs : Attr_In_Array; Idx : Attr_Index_Array; N : Natural)
+      return Natural
+   is
+      Total : Natural := 0;
+   begin
+      for I in 1 .. N loop
+         if I > Max_Attrs_Per_Object
+           or else Idx (I) not in 1 .. Max_Write_Attrs
+         then
+            return Dense_Write.Max_Block_Bytes;
+         end if;
+         if Attrs (Idx (I)).Name_Len > Max_Write_Attr_Name
+           or else Attrs (Idx (I)).Data_Len > Max_Write_Attr_Data
+           or else Attrs (Idx (I)).D_Class
+             not in Class_Fixed_Point | Class_Floating
+         then
+            return Dense_Write.Max_Block_Bytes;
+         end if;
+         declare
+            Need : constant Natural :=
+              Attr_Body_Size (Attrs (Idx (I)));
+         begin
+            if Need > Dense_Write.Max_Block_Bytes - Total then
+               return Dense_Write.Max_Block_Bytes;
+            end if;
+            Total := Total + Need;
+         end;
+      end loop;
+      return Dense_Write.Heap_Block_Bytes
+        (Dense_Write.Attr_Off_W, Total);
+   end Attr_Block_Size;
+
+   function Attr_Node_Size (N : Natural) return Natural is
+     (Dense_Write.Node_Bytes (N, Dense_Write.Attr_Rec_Bytes));
+
+   procedure Encode_Group_Header_New
+     (Buf          : in out Byte_Buffer;
+      Last         : in out Natural;
+      Links        : Child_Array;
+      N_Links      : Natural;
+      N_Attrs      : Natural;
+      Attrs        : Attr_In_Array;
+      Idx          : Attr_Index_Array;
+      Link_Heap    : File_Offset;
+      Link_Btree   : File_Offset;
+      Link_Dense   : Boolean;
+      Attr_Heap    : File_Offset;
+      Attr_Btree   : File_Offset;
+      Attr_Dense   : Boolean;
+      Error        : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      Start : Natural;
+      Image : Byte_Buffer (1 .. Max_Write_Attr_Msg) := [others => 0];
+      Len   : Natural;
+      E     : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if N_Links > Max_Group_Links
+        or else N_Attrs > Max_Attrs_Per_Object
+      then
+         return;
+      end if;
+      if N_Links > Snod_Links and then not Link_Dense then
+         return;
+      end if;
+      if N_Attrs > Max_Inline_Attrs and then not Attr_Dense then
+         return;
+      end if;
+
+      Begin_Header_V2 (Buf, Last, Start, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      Image (1) := 0;
+      Image (2) := 0;
+      Emit_V2_Message (Buf, Last, Msg_Group_Info, Image, 2, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      Image (1) := 0;
+      Image (2) := 0;
+      if Link_Dense then
+         Put_Offset_LE
+           (Image, 3, Unsigned_64 (Link_Heap), Write_Offset_Size);
+         Put_Offset_LE
+           (Image, 11, Unsigned_64 (Link_Btree), Write_Offset_Size);
+      else
+         Put_Offset_LE (Image, 3, Unsigned_64'Last, Write_Offset_Size);
+         Put_Offset_LE (Image, 11, Unsigned_64'Last, Write_Offset_Size);
+      end if;
+      Emit_V2_Message (Buf, Last, Msg_Link_Info, Image, 18, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      if not Link_Dense then
+         for C in 1 .. N_Links loop
+            Encode_Link_Body (Image, Len, Links (C), E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+            Emit_V2_Message (Buf, Last, Msg_Link, Image, Len, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end loop;
+      end if;
+
+      if Attr_Dense then
+         Image (1) := 0;
+         Image (2) := 0;
+         Put_Offset_LE
+           (Image, 3, Unsigned_64 (Attr_Heap), Write_Offset_Size);
+         Put_Offset_LE
+           (Image, 11, Unsigned_64 (Attr_Btree), Write_Offset_Size);
+         Emit_V2_Message (Buf, Last, Msg_Attribute_Info, Image, 18, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      else
+         for C in 1 .. N_Attrs loop
+            if Idx (C) not in 1 .. Max_Write_Attrs then
+               Error := Bad_Layout;
+               return;
+            end if;
+            Encode_Attr_Body (Image, Len, Attrs (Idx (C)), E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+            Emit_V2_Message (Buf, Last, Msg_Attribute, Image, Len, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end loop;
+      end if;
+
+      Finish_Header_V2 (Buf, Last, Start, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+      Error := None;
+   end Encode_Group_Header_New;
+
+
+   procedure Encode_Link_Region
+     (Buf        : in out Byte_Buffer;
+      Last       : in out Natural;
+      Links      : Child_Array;
+      N_Links    : Natural;
+      Heap_Addr  : File_Offset;
+      Block_Addr : File_Offset;
+      Btree_Addr : File_Offset;
+      Node_Addr  : File_Offset;
+      Block_Size : Natural;
+      Node_Size  : Natural;
+      Error      : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      HB      : constant Natural :=
+        Dense_Write.Direct_Header_Bytes (Dense_Write.Link_Off_W);
+      Start   : Natural;
+      Obj_Off : Natural;
+      Total   : Natural := 0;
+      Recs    : Dense_Write.Record_Array (1 .. N_Links) :=
+        [others => (Hash => 0, Off => 0, Len => 0)];
+      Image   : Byte_Buffer (1 .. Max_Write_Path + 16) := [others => 0];
+      Name    : Byte_Buffer (1 .. Max_Write_Path) := [others => 0];
+      Len     : Natural;
+      E       : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if N_Links not in 1 .. Max_Group_Links then
+         return;
+      end if;
+      if Last > Buf'Last - (Dense_Write.Heap_Header_Bytes + Block_Size
+                            + Dense_Write.Btree_Header_Bytes + Node_Size)
+      then
+         Error := No_Space;
+         return;
+      end if;
+      if Last + 1 < Buf'First then
+         Error := Bad_Offset;
+         return;
+      end if;
+
+      for C in 1 .. N_Links loop
+         Encode_Link_Body (Image, Len, Links (C), E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Len > Block_Size - HB - Total then
+            Error := Unsupported;
+            return;
+         end if;
+         Total := Total + Len;
+      end loop;
+
+      Start := Last + 1;
+      Dense_Write.Encode_Heap_Header
+        (Buf, Start, Dense_Write.Link_Id_Len, Dense_Write.Link_Max_Bits,
+         Block_Size, N_Links, Block_Size - HB - Total,
+         Block_Addr, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      declare
+         Block : constant Natural := Start + Dense_Write.Heap_Header_Bytes;
+      begin
+         for B in 0 .. Block_Size - 1 loop
+            pragma Loop_Invariant (Block + B <= Block + Block_Size - 1);
+            Buf (Buffer_Index (Block + B)) := 0;
+         end loop;
+         Dense_Write.Encode_Direct_Header
+           (Buf, Block, Heap_Addr, Dense_Write.Link_Off_W, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+
+         Obj_Off := HB;
+         for C in 1 .. N_Links loop
+            Encode_Link_Body (Image, Len, Links (C), E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+            for B in 1 .. Len loop
+               Buf (Buffer_Index (Block + Obj_Off + B - 1)) :=
+                 Image (B);
+            end loop;
+            for B in 1 .. Links (C).Name_Len loop
+               Name (B) := Links (C).Name (B);
+            end loop;
+            Recs (C) :=
+              (Hash => Jenkins_Lookup3 (Name (1 .. Links (C).Name_Len)),
+               Off  => Obj_Off,
+               Len  => Len);
+            Obj_Off := Obj_Off + Len;
+         end loop;
+
+         Dense_Write.Seal_Direct_Block
+           (Buf, Block, Block_Size, Dense_Write.Link_Off_W, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end;
+
+      declare
+         Bt : constant Natural :=
+           Start + Dense_Write.Heap_Header_Bytes + Block_Size;
+      begin
+         Dense_Write.Encode_Btree_Header
+           (Buf, Bt, Dense_Write.Btree_Type_Link, Node_Size,
+            Dense_Write.Link_Rec_Bytes, Node_Addr, N_Links, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         Dense_Write.Encode_Node
+           (Buf, Bt + Dense_Write.Btree_Header_Bytes,
+            Dense_Write.Btree_Type_Link, Node_Size, Recs, N_Links, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end;
+
+      Last := Start + Dense_Write.Heap_Header_Bytes + Block_Size
+        + Dense_Write.Btree_Header_Bytes + Node_Size - 1;
+      Error := None;
+   end Encode_Link_Region;
+
+
+   procedure Encode_Attr_Region
+     (Buf        : in out Byte_Buffer;
+      Last       : in out Natural;
+      Attrs      : Attr_In_Array;
+      Idx        : Attr_Index_Array;
+      N_Attrs    : Natural;
+      Heap_Addr  : File_Offset;
+      Block_Addr : File_Offset;
+      Btree_Addr : File_Offset;
+      Node_Addr  : File_Offset;
+      Block_Size : Natural;
+      Node_Size  : Natural;
+      Error      : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      HB      : constant Natural :=
+        Dense_Write.Direct_Header_Bytes (Dense_Write.Attr_Off_W);
+      Start   : Natural;
+      Obj_Off : Natural;
+      Total   : Natural := 0;
+      Recs    : Dense_Write.Record_Array (1 .. N_Attrs) :=
+        [others => (Hash => 0, Off => 0, Len => 0)];
+      Image   : Byte_Buffer (1 .. Max_Write_Attr_Msg) := [others => 0];
+      Name    : Byte_Buffer (1 .. Max_Write_Attr_Name) := [others => 0];
+      Len     : Natural;
+      E       : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if N_Attrs not in 1 .. Max_Attrs_Per_Object then
+         return;
+      end if;
+      if Last > Buf'Last - (Dense_Write.Heap_Header_Bytes + Block_Size
+                            + Dense_Write.Btree_Header_Bytes + Node_Size)
+      then
+         Error := No_Space;
+         return;
+      end if;
+      if Last + 1 < Buf'First then
+         Error := Bad_Offset;
+         return;
+      end if;
+
+      for C in 1 .. N_Attrs loop
+         if Idx (C) not in 1 .. Max_Write_Attrs then
+            Error := Bad_Layout;
+            return;
+         end if;
+         Encode_Attr_Body (Image, Len, Attrs (Idx (C)), E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         if Len > Block_Size - HB - Total then
+            Error := Unsupported;
+            return;
+         end if;
+         Total := Total + Len;
+      end loop;
+
+      Start := Last + 1;
+      Dense_Write.Encode_Heap_Header
+        (Buf, Start, Dense_Write.Attr_Id_Len, Dense_Write.Attr_Max_Bits,
+         Block_Size, N_Attrs, Block_Size - HB - Total,
+         Block_Addr, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      declare
+         Block : constant Natural := Start + Dense_Write.Heap_Header_Bytes;
+      begin
+         for B in 0 .. Block_Size - 1 loop
+            pragma Loop_Invariant (Block + B <= Block + Block_Size - 1);
+            Buf (Buffer_Index (Block + B)) := 0;
+         end loop;
+         Dense_Write.Encode_Direct_Header
+           (Buf, Block, Heap_Addr, Dense_Write.Attr_Off_W, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+
+         Obj_Off := HB;
+         for C in 1 .. N_Attrs loop
+            Encode_Attr_Body (Image, Len, Attrs (Idx (C)), E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+            for B in 1 .. Len loop
+               Buf (Buffer_Index (Block + Obj_Off + B - 1)) :=
+                 Image (B);
+            end loop;
+            for B in 1 .. Attrs (Idx (C)).Name_Len loop
+               Name (B) := Attrs (Idx (C)).Name (B);
+            end loop;
+            Recs (C) :=
+              (Hash => Jenkins_Lookup3
+                 (Name (1 .. Attrs (Idx (C)).Name_Len)),
+               Off  => Obj_Off,
+               Len  => Len);
+            Obj_Off := Obj_Off + Len;
+         end loop;
+
+         Dense_Write.Seal_Direct_Block
+           (Buf, Block, Block_Size, Dense_Write.Attr_Off_W, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end;
+
+      declare
+         Bt : constant Natural :=
+           Start + Dense_Write.Heap_Header_Bytes + Block_Size;
+      begin
+         Dense_Write.Encode_Btree_Header
+           (Buf, Bt, Dense_Write.Btree_Type_Attr, Node_Size,
+            Dense_Write.Attr_Rec_Bytes, Node_Addr, N_Attrs, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+         Dense_Write.Encode_Node
+           (Buf, Bt + Dense_Write.Btree_Header_Bytes,
+            Dense_Write.Btree_Type_Attr, Node_Size, Recs, N_Attrs, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end;
+
+      Last := Start + Dense_Write.Heap_Header_Bytes + Block_Size
+        + Dense_Write.Btree_Header_Bytes + Node_Size - 1;
+      Error := None;
+   end Encode_Attr_Region;
+
+
+   procedure Encode_Dataset_Header_V2_Attrs
+     (Buf       : in out Byte_Buffer;
+      Last      : in out Natural;
+      Rank      : Natural;
+      Dims      : Dim_Array;
+      D_Class   : Unsigned_8;
+      D_Flags   : Unsigned_8;
+      D_Size    : Natural;
+      Data_Addr : File_Offset;
+      Data_Size : Unsigned_64;
+      Is_Chunked  : Boolean;
+      Chunk_Dims  : Dim_Array;
+      Chunk_Btree : File_Offset;
+      Chunk_Filter : Filter_Kind;
+      Chunk_Level  : Natural;
+      N_Attrs   : Natural;
+      Attrs     : Attr_In_Array;
+      Idx       : Attr_Index_Array;
+      Attr_Heap : File_Offset;
+      Attr_Btree : File_Offset;
+      Attr_Dense : Boolean;
+      Error     : out Error_Kind)
+   is
+      pragma SPARK_Mode (Off);
+      Start : Natural;
+      Space : Byte_Buffer (1 .. 8 + 8 * Max_Dims) := [others => 0];
+      Image : Byte_Buffer (1 .. Max_Write_Attr_Msg) := [others => 0];
+      Ts    : Natural;
+      Ds    : Natural;
+      Lens  : Natural;
+      Len   : Natural;
+      E     : Error_Kind;
+   begin
+      Error := Bad_Layout;
+      if Rank not in 1 .. Max_Dims or else N_Attrs > Max_Attrs_Per_Object
+      then
+         return;
+      end if;
+      if N_Attrs > 8 and then not Attr_Dense then
+         return;
+      end if;
+      for D in 1 .. Max_Dims loop
+         exit when D > Rank;
+         if Dims (D) = 0 then
+            return;
+         end if;
+      end loop;
+      if D_Class = Class_Floating then
+         if D_Size not in 4 | 8 or else D_Flags /= Order_Float_LE then
+            return;
+         end if;
+         Ts := 24;
+      elsif D_Class = Class_Fixed_Point then
+         if D_Size not in 1 | 2 | 4 | 8
+           or else (D_Flags /= Order_Signed_LE
+                    and then D_Flags /= Order_Unsigned_LE)
+         then
+            return;
+         end if;
+         Ts := 16;
+      else
+         return;
+      end if;
+      if Chunk_Filter /= Filter_None then
+         if not Is_Chunked or else Chunk_Level > 9 then
+            Error := Bad_Layout;
+            return;
+         end if;
+      end if;
+
+      Begin_Header_V2 (Buf, Last, Start, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      Ds := 8 + Rank * 8;
+      Space (1) := 1;
+      Space (2) := Unsigned_8 (Rank);
+      for D in 1 .. Rank loop
+         Put_Offset_LE
+           (Space, Buffer_Index (9 + (D - 1) * 8), Dims (D),
+            Write_Length_Size);
+      end loop;
+      Emit_V2_Message (Buf, Last, Msg_Dataspace, Space, Ds, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+
+      declare
+         Field : Byte_Buffer (1 .. 24) := [others => 0];
+         Blen  : constant Natural :=
+           (if D_Class = Class_Floating then 24 else 16);
+      begin
+         Field (1) := 16#10# or D_Class;
+         Field (2) := D_Flags;
+         Put_U32_LE (Field, 5, Unsigned_32 (D_Size));
+         if D_Class = Class_Floating then
+            Put_U16_LE (Field, 3, Unsigned_16 (D_Size * 8 - 1));
+            Put_U16_LE (Field, 11, Unsigned_16 (D_Size * 8));
+            if D_Size = 8 then
+               Field (13) := 52;
+               Field (14) := 11;
+               Field (16) := 52;
+               Put_U32_LE (Field, 17, 1023);
+            else
+               Field (13) := 23;
+               Field (14) := 8;
+               Field (16) := 23;
+               Put_U32_LE (Field, 17, 127);
+            end if;
+         else
+            Put_U16_LE (Field, 11, Unsigned_16 (D_Size * 8));
+         end if;
+         Emit_V2_Message (Buf, Last, Msg_Datatype, Field, Blen, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      end;
+
+      if Chunk_Filter /= Filter_None then
+         declare
+            Field : Byte_Buffer (1 .. 64) := [others => 0];
+            Blen  : Natural := 0;
+         begin
+            Encode_Filter_Pipeline
+              (Field, Blen, Chunk_Filter, D_Size, Chunk_Level);
+            if Blen not in 32 | 56 then
+               Error := Bad_Layout;
+               return;
+            end if;
+            Emit_V2_Message (Buf, Last, Msg_Filter_Pipeline, Field, Blen, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end;
+      end if;
+
+      if Is_Chunked then
+         Lens := Pad8 (15 + 4 * Rank);
+         declare
+            Field : Byte_Buffer (1 .. 64) := [others => 0];
+         begin
+            Field (1) := 3;
+            Field (2) := Layout_Chunked;
+            Field (3) := Unsigned_8 (Rank + 1);
+            Put_Offset_LE (Field, 4, Chunk_Btree, Write_Offset_Size);
+            for D in 1 .. Rank loop
+               if Chunk_Dims (D) = 0
+                 or else Chunk_Dims (D) > Unsigned_64 (Unsigned_32'Last)
+               then
+                  Error := Bad_Layout;
+                  return;
+               end if;
+               Put_U32_LE
+                 (Field, Buffer_Index (12 + (D - 1) * 4),
+                  Unsigned_32 (Chunk_Dims (D)));
+            end loop;
+            Put_U32_LE
+              (Field, Buffer_Index (12 + Rank * 4), Unsigned_32 (D_Size));
+            Emit_V2_Message (Buf, Last, Msg_Data_Layout, Field, Lens, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end;
+      else
+         declare
+            Field : Byte_Buffer (1 .. 24) := [others => 0];
+         begin
+            Field (1) := 3;
+            Field (2) := Layout_Contiguous;
+            Put_Offset_LE (Field, 3, Data_Addr, Write_Offset_Size);
+            Put_Offset_LE (Field, 11, Data_Size, Write_Length_Size);
+            Emit_V2_Message (Buf, Last, Msg_Data_Layout, Field, 24, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end;
+      end if;
+
+      if Attr_Dense then
+         Image (1) := 0;
+         Image (2) := 0;
+         Put_Offset_LE
+           (Image, 3, Unsigned_64 (Attr_Heap), Write_Offset_Size);
+         Put_Offset_LE
+           (Image, 11, Unsigned_64 (Attr_Btree), Write_Offset_Size);
+         Emit_V2_Message (Buf, Last, Msg_Attribute_Info, Image, 18, E);
+         if E /= None then
+            Error := E;
+            return;
+         end if;
+      else
+         for C in 1 .. N_Attrs loop
+            if Idx (C) not in 1 .. Max_Write_Attrs then
+               Error := Bad_Layout;
+               return;
+            end if;
+            Encode_Attr_Body (Image, Len, Attrs (Idx (C)), E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+            Emit_V2_Message (Buf, Last, Msg_Attribute, Image, Len, E);
+            if E /= None then
+               Error := E;
+               return;
+            end if;
+         end loop;
+      end if;
+
+      Finish_Header_V2 (Buf, Last, Start, E);
+      if E /= None then
+         Error := E;
+         return;
+      end if;
+      Error := None;
+   end Encode_Dataset_Header_V2_Attrs;
+
 
 end Hdf5_Spot.Writer;
